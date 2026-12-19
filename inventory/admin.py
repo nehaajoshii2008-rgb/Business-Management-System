@@ -1,10 +1,21 @@
 from django.contrib import admin
-from .models import StoreProfile, Category, Product, Batch, Customer, Invoice, InvoiceItem, KhataLedger
+from .models import (
+    StoreProfile, Category, Product, Batch, Customer,
+    Invoice, InvoiceItem, KhataLedger, KycVerificationAttempt, ManualPaymentAuditLog
+)
 
 
 @admin.register(StoreProfile)
 class StoreProfileAdmin(admin.ModelAdmin):
-    list_display = ('name', 'phone', 'upi_id', 'gstin', 'gst_enabled', 'default_tax_rate')
+    list_display = ('name', 'owner_full_name', 'phone', 'upi_id', 'gstin', 'pan_masked', 'aadhaar_last4', 'kyc_status')
+    readonly_fields = ('pan_encrypted', 'pan_masked', 'pan_hash', 'aadhaar_last4', 'kyc_reference_id')
+
+
+@admin.register(KycVerificationAttempt)
+class KycVerificationAttemptAdmin(admin.ModelAdmin):
+    list_display = ('attempt_type', 'status', 'pan_masked', 'aadhaar_last4', 'provider', 'reference_id', 'created_at')
+    list_filter = ('status', 'attempt_type', 'provider')
+    search_fields = ('pan_masked', 'reference_id', 'ip_address')
 
 
 @admin.register(Category)
@@ -59,3 +70,10 @@ class KhataLedgerAdmin(admin.ModelAdmin):
     list_display = ('customer', 'entry_type', 'amount', 'payment_mode', 'notes', 'created_at')
     list_filter = ('entry_type', 'payment_mode', 'created_at')
     search_fields = ('customer__name', 'customer__phone', 'notes')
+
+
+@admin.register(ManualPaymentAuditLog)
+class ManualPaymentAuditLogAdmin(admin.ModelAdmin):
+    list_display = ('store', 'amount', 'authorized_by', 'reason', 'ip_address', 'created_at')
+    list_filter = ('created_at',)
+    search_fields = ('client_invoice_id', 'reason', 'authorized_by__username')

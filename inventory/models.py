@@ -37,13 +37,54 @@ class StoreProfile(models.Model):
     paytm_is_staging = models.BooleanField(default=False, help_text="Use Paytm staging environment for testing")
     razorpay_key_id = models.CharField(max_length=120, blank=True, default='', help_text="Razorpay Key ID for automatic UPI QR detection")
     razorpay_key_secret = models.CharField(max_length=120, blank=True, default='', help_text="Razorpay Key Secret for automatic UPI QR detection")
-    pan_number = models.CharField(max_length=10, blank=True, null=True, help_text="PAN Card Number for Merchant KYC")
-    aadhaar_number = models.CharField(max_length=12, blank=True, null=True, help_text="12-digit Aadhaar Card Number")
-    kyc_status = models.CharField(max_length=20, choices=[('VERIFIED', 'KYC Verified'), ('PENDING', 'Verification Pending'), ('REJECTED', 'Rejected')], default='VERIFIED')
+    # Merchant KYC fields: full Aadhaar is NEVER stored; PAN is encrypted at rest and masked in UI
+    owner_full_name = models.CharField(max_length=150, blank=True, default='', help_text="Owner legal name used for PAN matching")
+    pan_encrypted = models.TextField(blank=True, default='', help_text="Fernet-encrypted PAN stored safely at rest")
+    pan_masked = models.CharField(max_length=10, blank=True, default='', help_text="Masked PAN (e.g. ABCDE****F)")
+    pan_hash = models.CharField(max_length=64, blank=True, default='', db_index=True, help_text="HMAC-SHA256 hash for duplicate PAN lookup")
+    aadhaar_last4 = models.CharField(max_length=4, blank=True, default='', help_text="Only last 4 digits of Aadhaar are stored")
+    kyc_status = models.CharField(
+        max_length=20,
+        choices=[('PENDING', 'Pending'), ('VERIFIED', 'Verified'), ('FAILED', 'Failed')],
+        default='PENDING'
+    )
+    kyc_provider = models.CharField(max_length=40, blank=True, default='sandbox')
+    kyc_reference_id = models.CharField(max_length=120, blank=True, default='', help_text="Provider reference ID for KYC audit")
+    kyc_failure_reason = models.CharField(max_length=255, blank=True, default='')
+    kyc_consent_given = models.BooleanField(default=False)
+    kyc_consent_at = models.DateTimeField(null=True, blank=True)
+    kyc_verified_at = models.DateTimeField(null=True, blank=True)
     gst_enabled = models.BooleanField(default=True)
     default_tax_rate = models.DecimalField(max_digits=5, decimal_places=2, default=Decimal('18.00'), help_text="Default GST %")
     thermal_printer_width = models.IntegerField(default=58, help_text="58 or 80 mm")
     updated_at = models.DateTimeField(auto_now=True)
+
+    def set_pan(self, raw_pan):
+        """Encrypt and mask PAN before saving; never keep plaintext PAN in DB."""
+        from .services.kyc import encrypt_pan, hash_pan, mask_pan
+        clean = str(raw_pan or '').strip().upper()
+        self.pan_encrypted = encrypt_pan(clean)
+        self.pan_masked = mask_pan(clean)
+        self.pan_hash = hash_pan(clean)
+
+    def get_pan_decrypted(self):
+        """Decrypt PAN only when needed internally."""
+        from .services.kyc import decrypt_pan
+        return decrypt_pan(self.pan_encrypted)
+
+    @property
+    def pan_number(self):
+        """Return masked PAN so templates never accidentally print raw PAN."""
+        return self.pan_masked
+
+    @property
+    def aadhaar_display(self):
+        """Display only masked last-4 Aadhaar digits."""
+        return f"XXXX-XXXX-{self.aadhaar_last4}" if self.aadhaar_last4 else "N/A"
+
+    @property
+    def is_kyc_verified(self):
+        return self.kyc_status == 'VERIFIED'
 
     def __str__(self):
         return f"{self.name} [{self.get_store_type_display()}] (Owner: {self.owner.username if self.owner else 'Default'})"
@@ -91,8 +132,14 @@ class Product(models.Model):
     category = models.ForeignKey(Category, on_delete=models.SET_NULL, null=True, blank=True, related_name='products')
     hsn_code = models.CharField(max_length=20, blank=True, default="3303")
     unit = models.CharField(max_length=20, choices=UNIT_CHOICES, default='Pcs')
+    pack_size = models.DecimalField(
+        max_digits=10,
+        decimal_places=3,
+        default=Decimal('1.000'),
+        help_text="Stock units per 1 priced pack (e.g. 100 if stock is in ml and price is per 100ml bottle)"
+    )
     gst_rate = models.DecimalField(max_digits=5, decimal_places=2, default=Decimal('18.00'), help_text="GST percentage e.g. 0, 5, 12, 18, 28")
-    min_stock_alert = models.IntegerField(default=5, help_text="Reorder threshold trigger")
+    min_stock_alert = models.IntegerField(default=5, help_text="Reorder threshold trigger (in packs/bottles)")
     is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
@@ -103,10 +150,31 @@ class Product(models.Model):
         unique_together = ['store', 'sku']
 
     @property
+    def effective_pack_size(self):
+        """Return safe positive pack_size (defaults to 1 when not divided into ml/gm)."""
+        if self.pack_size and self.pack_size > 0:
+            return self.pack_size
+        return Decimal('1.000')
+
+    @property
     def total_stock(self):
         """Aggregate available stock across all active batches."""
         total = self.batches.aggregate(total=models.Sum('current_stock'))['total']
         return total or 0
+
+    @property
+    def total_packs(self):
+        """Convert raw stock (e.g. ml) into priced packs/bottles: stock / pack_size."""
+        return Decimal(self.total_stock) / self.effective_pack_size
+
+    def stock_cost_value(self):
+        """Calculate total cost value across active batches using (stock / pack_size) * cost_price."""
+        pack_div = self.effective_pack_size
+        total_val = Decimal('0.00')
+        for b in self.batches.all():
+            if b.current_stock > 0:
+                total_val += (Decimal(b.current_stock) / pack_div) * b.cost_price
+        return total_val
 
     @property
     def active_batch(self):
@@ -136,7 +204,16 @@ class Product(models.Model):
 
     @property
     def is_low_stock(self):
-        return self.total_stock <= self.min_stock_alert
+        """Compare available packs (stock / pack_size) against min_stock_alert."""
+        return self.total_packs <= Decimal(self.min_stock_alert)
+
+    @property
+    def has_expiring_soon(self):
+        return any(b.current_stock > 0 and b.is_expiring_soon for b in self.batches.all())
+
+    @property
+    def has_expired(self):
+        return any(b.current_stock > 0 and b.is_expired for b in self.batches.all())
 
 
 class Batch(models.Model):
@@ -223,6 +300,8 @@ class Invoice(models.Model):
     
     is_gst = models.BooleanField(default=True)
     synced_from_offline = models.BooleanField(default=False)
+    payment_id = models.CharField(max_length=120, blank=True, default='', db_index=True, help_text="Gateway payment ID or manual reference")
+    payment_timestamp = models.DateTimeField(null=True, blank=True, help_text="Exact time when payment was confirmed")
     created_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True)
     created_at = models.DateTimeField(default=timezone.now, db_index=True)
 
@@ -273,15 +352,16 @@ class KhataLedger(models.Model):
 
 
 class UpiPaymentSession(models.Model):
-    """Tracks dynamic Razorpay UPI QR sessions for automatic payment detection."""
+    """Tracks dynamic Razorpay / Paytm UPI QR & payment link sessions for auto-confirmation."""
     STATUS_CHOICES = [
-        ('PENDING', 'Pending Payment'),
+        ('PENDING', 'Waiting'),
         ('PAID', 'Paid'),
-        ('EXPIRED', 'Expired / Closed'),
+        ('FAILED', 'Failed'),
+        ('EXPIRED', 'Expired'),
     ]
 
     store = models.ForeignKey(StoreProfile, on_delete=models.CASCADE, related_name='upi_sessions')
-    gateway = models.CharField(max_length=20, default='PAYTM')
+    gateway = models.CharField(max_length=20, default='RAZORPAY')
     qr_id = models.CharField(max_length=100, unique=True, db_index=True)
     order_id = models.CharField(max_length=100, blank=True, default='', db_index=True)
     client_invoice_id = models.CharField(max_length=100, blank=True, default='', db_index=True)
@@ -290,11 +370,67 @@ class UpiPaymentSession(models.Model):
     razorpay_payment_id = models.CharField(max_length=100, blank=True, default='')
     customer_vpa = models.CharField(max_length=120, blank=True, default='')
     image_url = models.URLField(max_length=500, blank=True, default='')
+    payment_link_url = models.URLField(max_length=500, blank=True, default='')
+    failure_reason = models.CharField(max_length=255, blank=True, default='')
+    webhook_event_id = models.CharField(max_length=120, blank=True, default='')
+    invoice = models.ForeignKey(Invoice, on_delete=models.SET_NULL, null=True, blank=True, related_name='upi_sessions')
+    pending_cart_json = models.TextField(blank=True, default='', help_text="Cart snapshot so webhook can auto-create bill idempotently")
     created_at = models.DateTimeField(auto_now_add=True)
     paid_at = models.DateTimeField(null=True, blank=True)
 
     def __str__(self):
         return f"QR {self.qr_id} - ₹{self.amount} ({self.status})"
+
+    class Meta:
+        ordering = ['-created_at']
+
+
+class ManualPaymentAuditLog(models.Model):
+    """Audit trail whenever an owner manually overrides UPI QR confirmation."""
+    store = models.ForeignKey(StoreProfile, on_delete=models.CASCADE, related_name='manual_payment_audits')
+    invoice = models.ForeignKey(Invoice, on_delete=models.SET_NULL, null=True, blank=True, related_name='manual_payment_audits')
+    authorized_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True)
+    client_invoice_id = models.CharField(max_length=100, blank=True, default='', db_index=True)
+    amount = models.DecimalField(max_digits=10, decimal_places=2)
+    reason = models.CharField(max_length=255, blank=True, default='')
+    ip_address = models.CharField(max_length=64, blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self):
+        return f"Manual Override ₹{self.amount} by {self.authorized_by} ({self.created_at:%Y-%m-%d %H:%M})"
+
+    class Meta:
+        ordering = ['-created_at']
+
+
+class KycVerificationAttempt(models.Model):
+    """Tracks KYC verification attempts for rate-limiting and admin review (no full Aadhaar/PAN stored)."""
+    ATTEMPT_TYPES = [
+        ('PAN_CHECK', 'PAN Check'),
+        ('AADHAAR_OTP_SEND', 'Aadhaar OTP Send'),
+        ('AADHAAR_OTP_VERIFY', 'Aadhaar OTP Verify'),
+        ('DIGILOCKER', 'DigiLocker Verify'),
+        ('REGISTER_KYC', 'Registration KYC'),
+    ]
+    STATUS_CHOICES = [
+        ('SUCCESS', 'Success'),
+        ('FAILED', 'Failed'),
+        ('RATE_LIMITED', 'Rate Limited'),
+    ]
+
+    store = models.ForeignKey(StoreProfile, on_delete=models.CASCADE, related_name='kyc_attempts', null=True, blank=True)
+    ip_address = models.CharField(max_length=64, blank=True, default='', db_index=True)
+    attempt_type = models.CharField(max_length=30, choices=ATTEMPT_TYPES, default='REGISTER_KYC')
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default='SUCCESS')
+    pan_masked = models.CharField(max_length=10, blank=True, default='')
+    aadhaar_last4 = models.CharField(max_length=4, blank=True, default='')
+    provider = models.CharField(max_length=40, blank=True, default='sandbox')
+    reference_id = models.CharField(max_length=120, blank=True, default='')
+    failure_reason = models.CharField(max_length=255, blank=True, default='')
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    def __str__(self):
+        return f"{self.attempt_type} ({self.status}) - {self.pan_masked or self.ip_address}"
 
     class Meta:
         ordering = ['-created_at']

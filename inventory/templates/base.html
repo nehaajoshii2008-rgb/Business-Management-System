@@ -120,6 +120,11 @@
                             <i class="bi bi-graph-up-arrow me-1"></i><span data-i18n="nav_analytics">Capital Analytics</span>
                         </a>
                     </li>
+                    <li class="nav-item">
+                        <a class="nav-link {% if request.resolver_match.url_name == 'bill_history' %}active fw-bold text-warning{% endif %}" href="{% url 'bill_history' %}">
+                            <i class="bi bi-receipt-cutoff me-1"></i><span data-i18n="nav_bills">Bill History</span>
+                        </a>
+                    </li>
                 </ul>
 
                 <!-- Right Side Tools: Language Switcher, AI Tutorial Button, Live Clock, Sync Badge -->
@@ -169,6 +174,23 @@
                         <i class="bi bi-wifi me-1"></i> <span data-i18n="nav_online">ONLINE</span>
                     </span>
 
+                    <!-- Merchant KYC Status Badge -->
+                    {% if user.is_authenticated and not user.is_superuser %}
+                        {% if store.kyc_status == 'VERIFIED' %}
+                        <span class="badge bg-success py-2 px-2" title="PAN &amp; Aadhaar Verified">
+                            <i class="bi bi-patch-check-fill me-1"></i><span data-i18n="kyc_verified_badge">Verified Merchant</span>
+                        </span>
+                        {% elif store.kyc_status == 'FAILED' %}
+                        <a href="{% url 'kyc_verify' %}" class="badge bg-danger text-decoration-none py-2 px-2">
+                            <i class="bi bi-exclamation-octagon-fill me-1"></i><span data-i18n="kyc_failed_badge">KYC Failed</span>
+                        </a>
+                        {% else %}
+                        <a href="{% url 'kyc_verify' %}" class="badge bg-warning text-dark text-decoration-none py-2 px-2">
+                            <i class="bi bi-clock-fill me-1"></i><span data-i18n="kyc_pending_badge">KYC Pending</span>
+                        </a>
+                        {% endif %}
+                    {% endif %}
+
                     <!-- Super Admin Dashboard Link -->
                     {% if user.is_superuser or user.username.lower == 'admin' %}
                     <a href="{% url 'admin_dashboard' %}" class="btn btn-primary btn-sm fw-bold">
@@ -187,11 +209,22 @@
                         </button>
                         <ul class="dropdown-menu dropdown-menu-end shadow-lg border-0 mt-2" aria-labelledby="cashierDropdown">
                             <li class="dropdown-header text-uppercase small" data-i18n="nav_store_header">Logged-in Store</li>
-                            <li><a class="dropdown-item fw-bold" href="#"><i class="bi bi-shop me-2"></i>{{ store.name }}</a></li>
+                            <li>
+                                <a class="dropdown-item fw-bold" href="{% url 'kyc_verify' %}">
+                                    <i class="bi bi-shop me-2"></i>{{ store.name }}
+                                    {% if store.kyc_status == 'VERIFIED' %}
+                                        <span class="badge bg-success ms-1">Verified</span>
+                                    {% endif %}
+                                </a>
+                            </li>
                             <li><a class="dropdown-item small text-muted" href="#"><i class="bi bi-qr-code me-2"></i>UPI: <strong>{{ store.upi_id }}</strong></a></li>
-                            {% if store.pan_number %}
-                            <li><a class="dropdown-item small text-muted" href="#"><i class="bi bi-card-heading me-2"></i>PAN: {{ store.pan_number }}</a></li>
+                            {% if store.pan_masked %}
+                            <li><a class="dropdown-item small text-muted" href="{% url 'kyc_verify' %}"><i class="bi bi-card-heading me-2"></i>PAN: {{ store.pan_masked }}</a></li>
                             {% endif %}
+                            {% if store.aadhaar_last4 %}
+                            <li><a class="dropdown-item small text-muted" href="{% url 'kyc_verify' %}"><i class="bi bi-fingerprint me-2"></i>Aadhaar: {{ store.aadhaar_display }}</a></li>
+                            {% endif %}
+                            <li><a class="dropdown-item small fw-semibold" href="{% url 'kyc_verify' %}"><i class="bi bi-shield-check me-2"></i>Merchant KYC ({{ store.kyc_status }})</a></li>
                             <li><hr class="dropdown-divider"></li>
                             {% if not user.is_superuser %}
                             <li><a class="dropdown-item text-danger small" href="{% url 'delete_account' %}"><i class="bi bi-trash me-2"></i>Delete Store Account</a></li>

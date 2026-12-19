@@ -1,9 +1,9 @@
 /**
- * ISBMS POS Offline Sync Engine (USP 1)
+ * VyaparSetu POS Offline Sync Engine (USP 1)
  * Leverages IndexedDB for zero-downtime offline queueing when cloud spins down or Wi-Fi drops.
  */
 
-const DB_NAME = 'ISBMS_POS_DB';
+const DB_NAME = 'VYAPARSETU_POS_DB';
 const DB_VERSION = 1;
 const STORE_NAME = 'offline_invoices';
 
@@ -23,7 +23,7 @@ function initOfflineDB() {
 
         request.onsuccess = (event) => {
             db = event.target.result;
-            console.log('IndexedDB ISBMS_POS_DB initialized successfully.');
+            console.log('IndexedDB VYAPARSETU_POS_DB initialized successfully.');
             updateSyncStatusBadge();
             syncOfflineInvoicesToServer();
             resolve(db);

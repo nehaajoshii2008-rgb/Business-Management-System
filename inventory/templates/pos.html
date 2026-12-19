@@ -133,19 +133,19 @@
         <div class="card card-custom p-3">
             <div class="form-check form-switch mb-3">
                 <input class="form-check-input" type="checkbox" id="gst-toggle" checked onchange="calculateCartTotals()">
-                <label class="form-check-label fw-bold" for="gst-toggle">Apply GST Tax Calculation</label>
+                <label class="form-check-label fw-bold" for="gst-toggle" data-i18n="pos_apply_gst">Apply GST Tax Calculation</label>
             </div>
 
             <div class="d-flex justify-content-between mb-2">
-                <span class="text-muted">Subtotal (excl. Tax):</span>
+                <span class="text-muted" data-i18n="pos_subtotal">Subtotal (excl. Tax):</span>
                 <span class="fw-bold" id="summary-subtotal">₹0.00</span>
             </div>
             <div class="d-flex justify-content-between mb-2">
-                <span class="text-muted">GST Tax Amount:</span>
+                <span class="text-muted" data-i18n="pos_gst_amount">GST Tax Amount:</span>
                 <span class="fw-bold text-success" id="summary-tax">₹0.00</span>
             </div>
             <div class="d-flex justify-content-between mb-3 align-items-center">
-                <span class="text-muted">Discount (₹):</span>
+                <span class="text-muted" data-i18n="pos_discount">Discount (₹):</span>
                 <input type="number" id="summary-discount" class="form-control form-control-sm w-50 text-end" value="0.00" min="0" step="1" oninput="calculateCartTotals()">
             </div>
 
@@ -158,7 +158,7 @@
             <!-- UPI QR Trigger Modal Button -->
             <div id="upi-qr-trigger-wrapper" class="d-none mb-2">
                 <button class="btn btn-primary w-100 btn-lg fw-bold" onclick="showUpiQrModal()">
-                    <i class="bi bi-qr-code me-2"></i>Generate Dynamic UPI QR
+                    <i class="bi bi-qr-code me-2"></i><span data-i18n="pos_btn_upi_qr">Generate Dynamic UPI QR</span>
                 </button>
                 <div class="d-flex justify-content-between align-items-center mt-1 px-1">
                     <small id="gateway-status-badge" class="fw-semibold {% if active_gateway != 'NONE' %}text-success{% else %}text-muted{% endif %}">
@@ -193,10 +193,16 @@
                 <h4 class="fw-bold text-primary mb-1"><i class="bi bi-qr-code-scan me-2"></i>Scan & Pay via Any UPI App</h4>
                 <p class="text-muted small mb-2">{{ store.name }} | UPI ID: <strong id="upi-display-vpa">{{ store.upi_id }}</strong></p>
 
-                <!-- Auto-Detect Status Banner (Razorpay Mode) -->
+                <!-- Live Payment Status Pill (Waiting / Paid / Failed / Expired) -->
+                <div class="mb-2">
+                    <span id="upi-live-status-badge" class="badge bg-info text-dark fs-6 px-3 py-2">
+                        <span class="spinner-grow spinner-grow-sm me-1" role="status"></span>Waiting
+                    </span>
+                </div>
+
+                <!-- Auto-Detect Status Banner (Razorpay / Paytm Mode) -->
                 <div id="upi-autodetect-banner" class="alert alert-info py-2 px-3 small fw-bold d-none mb-2">
-                    <span class="spinner-grow spinner-grow-sm text-primary me-2" role="status"></span>
-                    Waiting for customer payment... Will show <strong>Payment Done</strong> automatically!
+                    Waiting for customer payment... Receipt will auto-print once <strong>Paid</strong>!
                 </div>
 
                 <!-- Error Banner -->
@@ -211,7 +217,13 @@
                 </div>
 
                 <h2 class="fw-bold text-dark mb-1" id="upi-modal-amount">₹0.00</h2>
-                <p class="text-muted small mb-3">Ask customer to scan with GPay, PhonePe, Paytm, or BHIM</p>
+                <p class="text-muted small mb-2">Ask customer to scan with GPay, PhonePe, Paytm, or BHIM</p>
+
+                <div id="upi-payment-link-wrap" class="mb-2 d-none">
+                    <a id="upi-payment-link-btn" href="#" target="_blank" class="btn btn-sm btn-outline-primary fw-bold">
+                        <i class="bi bi-box-arrow-up-right me-1"></i>Open Razorpay Payment Link
+                    </a>
+                </div>
 
                 <div class="form-check form-switch d-inline-flex align-items-center gap-2 mb-3">
                     <input class="form-check-input" type="checkbox" id="upi-auto-print" checked>
@@ -220,22 +232,37 @@
 
                 <div id="upi-manual-actions" class="d-flex gap-2">
                     <button type="button" class="btn btn-secondary w-50 fw-bold" data-bs-dismiss="modal">Cancel</button>
-                    <button type="button" class="btn btn-success w-50 fw-bold" id="btn-upi-payment-done" onclick="confirmUpiPaymentAndCheckout()">
-                        <i class="bi bi-check-circle-fill me-1"></i>Payment Done
+                    <button type="button" class="btn btn-outline-warning text-dark w-50 fw-bold" id="btn-upi-payment-done" onclick="toggleOwnerManualBox()">
+                        <i class="bi bi-shield-lock me-1"></i>Manual Fallback (Owner)
                     </button>
                 </div>
 
                 <div id="upi-autodetect-footer" class="d-none">
                     <button type="button" class="btn btn-secondary w-100 fw-bold mb-2" data-bs-dismiss="modal">Cancel Payment</button>
-                    <button type="button" class="btn btn-link btn-sm text-muted text-decoration-none" onclick="confirmUpiPaymentAndCheckout()">
-                        Bank delayed? Mark Payment Done manually
+                    <button type="button" class="btn btn-link btn-sm text-muted text-decoration-none" onclick="toggleOwnerManualBox()">
+                        Gateway delayed? Manual Fallback (Owner Permission Required)
+                    </button>
+                </div>
+
+                <!-- Owner-Permission Manual Fallback Box (Saved to Audit Log) -->
+                <div id="upi-owner-manual-box" class="mt-3 p-3 bg-light border border-warning rounded text-start d-none">
+                    <h6 class="fw-bold text-dark mb-1"><i class="bi bi-shield-lock-fill text-warning me-1"></i>Owner Authorization Required</h6>
+                    <p class="text-muted mb-2" style="font-size: 0.75rem;">Only the store owner can confirm a UPI payment manually. This action is recorded in the audit log.</p>
+                    <div class="mb-2">
+                        <input type="password" id="manual-owner-password" class="form-control form-control-sm" placeholder="Enter Store Owner Password">
+                    </div>
+                    <div class="mb-2">
+                        <input type="text" id="manual-override-reason" class="form-control form-control-sm" placeholder="Reason (e.g. Received on GPay, webhook delayed)">
+                    </div>
+                    <button type="button" class="btn btn-warning btn-sm w-100 fw-bold" id="btn-authorize-manual" onclick="submitOwnerManualConfirm()">
+                        <i class="bi bi-check-circle me-1"></i>Authorize &amp; Complete Bill
                     </button>
                 </div>
 
                 <div id="upi-setup-hint" class="mt-3 pt-2 border-top d-none">
-                    <small class="text-muted">Want it to show <strong>Payment Done</strong> automatically without clicking? </small>
+                    <small class="text-muted">Want it to show <strong>Paid</strong> automatically without clicking? </small>
                     <button type="button" class="btn btn-link btn-sm p-0 fw-bold text-decoration-none" onclick="openGatewaySettingsFromQr()">
-                        Connect Paytm for Business
+                        Connect Razorpay / Paytm
                     </button>
                 </div>
             </div>
@@ -347,6 +374,7 @@
 <div id="thermal-receipt" class="d-none">
     <div style="text-align: center; border-bottom: 1px dashed #000; padding-bottom: 5px; margin-bottom: 5px;">
         <h3 style="margin: 0; font-size: 14px; font-weight: bold;">{{ store.name|upper }}</h3>
+        {% if store.kyc_status == 'VERIFIED' %}<p style="margin: 0; font-size: 10px; font-weight: bold;">[VERIFIED MERCHANT]</p>{% endif %}
         <p style="margin: 0;">{{ store.address }}</p>
         <p style="margin: 0;">Ph: {{ store.phone }}</p>
         {% if store.gstin %}<p style="margin: 0;">GSTIN: {{ store.gstin }}</p>{% endif %}
@@ -459,13 +487,16 @@
             const batchInfo = prod.batches.length > 0 
                 ? `Batch: ${prod.batches[0].batch_number} (Exp: ${prod.batches[0].expiry_date || 'N/A'})` 
                 : 'No Active Batch';
+            const packNote = prod.pack_size && prod.pack_size > 1
+                ? ` | Pack: ${prod.pack_size} ${prod.unit}`
+                : '';
 
             html += `
                 <button type="button" class="list-group-item list-group-item-action search-result-item d-flex justify-content-between align-items-center"
                         onclick="addToCart(${JSON.stringify(prod).replace(/"/g, '&quot;')})">
                     <div>
                         <div class="fw-bold text-dark">${prod.name} <span class="badge bg-secondary ms-1">${prod.sku}</span></div>
-                        <small class="text-muted">${batchInfo} | Unit: ${prod.unit}</small>
+                        <small class="text-muted">${batchInfo} | Unit: ${prod.unit}${packNote}</small>
                     </div>
                     <div class="text-end">
                         <span class="fs-5 fw-bold text-success">₹${prod.selling_price.toFixed(2)}</span>
@@ -746,9 +777,88 @@
         }
     }
 
+    function setUpiLiveStatus(state, extraText = '') {
+        const badge = document.getElementById('upi-live-status-badge');
+        if (!badge) return;
+        if (state === 'PAID') {
+            badge.className = 'badge bg-success fs-6 px-3 py-2';
+            badge.innerHTML = '<i class="bi bi-check-circle-fill me-1"></i>Paid';
+        } else if (state === 'FAILED') {
+            badge.className = 'badge bg-danger fs-6 px-3 py-2';
+            badge.innerHTML = `<i class="bi bi-x-circle-fill me-1"></i>Failed${extraText ? ': ' + extraText : ''}`;
+        } else if (state === 'EXPIRED') {
+            badge.className = 'badge bg-secondary fs-6 px-3 py-2';
+            badge.innerHTML = '<i class="bi bi-hourglass-bottom me-1"></i>Expired';
+        } else {
+            badge.className = 'badge bg-info text-dark fs-6 px-3 py-2';
+            badge.innerHTML = '<span class="spinner-grow spinner-grow-sm me-1" role="status"></span>Waiting';
+        }
+    }
+
+    function toggleOwnerManualBox() {
+        const box = document.getElementById('upi-owner-manual-box');
+        box.classList.toggle('d-none');
+        if (!box.classList.contains('d-none')) {
+            document.getElementById('manual-owner-password').focus();
+        }
+    }
+
+    async function submitOwnerManualConfirm() {
+        const password = document.getElementById('manual-owner-password').value;
+        const reason = document.getElementById('manual-override-reason').value.trim();
+        const totals = calculateCartTotals();
+        const btn = document.getElementById('btn-authorize-manual');
+
+        if (!password) {
+            showToast('Enter owner password to authorize manual confirmation', 'warning');
+            return;
+        }
+        if (reason.length < 3) {
+            showToast('Enter a short reason for the audit log', 'warning');
+            return;
+        }
+
+        btn.disabled = true;
+        btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Authorizing...';
+        try {
+            const res = await fetch('/api/pos/upi-manual-confirm/', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-CSRFToken': getCookie('csrftoken')
+                },
+                body: JSON.stringify({
+                    owner_password: password,
+                    reason: reason,
+                    client_invoice_id: pendingUpiClientInvoiceId,
+                    amount: totals.grand_total.toFixed(2),
+                    qr_id: activeQrId || ''
+                })
+            });
+            const data = await res.json();
+            if (!res.ok || !data.success) {
+                showToast(data.error || 'Owner authorization failed', 'danger');
+                return;
+            }
+            document.getElementById('manual-owner-password').value = '';
+            document.getElementById('manual-override-reason').value = '';
+            await confirmUpiPaymentAndCheckout({
+                autoDetected: false,
+                paymentId: data.payment_id,
+                paymentRef: `${data.payment_id} (Owner Override)`
+            });
+        } catch (err) {
+            showToast('Network error authorizing manual payment', 'danger');
+        } finally {
+            btn.disabled = false;
+            btn.innerHTML = '<i class="bi bi-check-circle me-1"></i>Authorize &amp; Complete Bill';
+        }
+    }
+
     function resetUpiModalToQrStep() {
         stopUpiStatusPolling();
         upiConfirmInFlight = false;
+        setUpiLiveStatus('WAITING');
         document.getElementById('upi-qr-step').classList.remove('d-none');
         document.getElementById('upi-done-step').classList.add('d-none');
         document.getElementById('upi-autodetect-banner').classList.add('d-none');
@@ -756,9 +866,13 @@
         document.getElementById('upi-manual-actions').classList.remove('d-none');
         document.getElementById('upi-autodetect-footer').classList.add('d-none');
         document.getElementById('upi-setup-hint').classList.add('d-none');
+        document.getElementById('upi-payment-link-wrap').classList.add('d-none');
+        document.getElementById('upi-owner-manual-box').classList.add('d-none');
+        document.getElementById('manual-owner-password').value = '';
+        document.getElementById('manual-override-reason').value = '';
         const btnDone = document.getElementById('btn-upi-payment-done');
         btnDone.disabled = false;
-        btnDone.innerHTML = '<i class="bi bi-check-circle-fill me-1"></i>Payment Done';
+        btnDone.innerHTML = '<i class="bi bi-shield-lock me-1"></i>Manual Fallback (Owner)';
     }
 
     async function showUpiQrModal() {
@@ -786,6 +900,21 @@
         const modal = bootstrap.Modal.getOrCreateInstance(modalEl);
         modal.show();
 
+        const cartPayload = {
+            client_invoice_id: pendingUpiClientInvoiceId,
+            items: cart.map(item => ({
+                product_id: item.product_id,
+                batch_id: item.batch_id,
+                quantity: item.quantity,
+                unit_price: item.unit_price
+            })),
+            customer_phone: document.getElementById('cust-phone').value.trim(),
+            customer_name: document.getElementById('cust-name').value.trim(),
+            payment_mode: 'UPI',
+            discount_amount: totals.discount,
+            is_gst: document.getElementById('gst-toggle').checked
+        };
+
         try {
             const res = await fetch('/api/pos/upi-qr/create/', {
                 method: 'POST',
@@ -795,13 +924,15 @@
                 },
                 body: JSON.stringify({
                     amount: totals.grand_total.toFixed(2),
-                    client_invoice_id: pendingUpiClientInvoiceId
+                    client_invoice_id: pendingUpiClientInvoiceId,
+                    cart_payload: cartPayload
                 })
             });
             const data = await res.json();
 
             if (!res.ok || !data.success) {
                 qrLoading.classList.add('d-none');
+                setUpiLiveStatus('FAILED');
                 errBox.innerText = data.error || 'Failed to generate UPI QR';
                 errBox.classList.remove('d-none');
                 return;
@@ -816,6 +947,11 @@
                 qrImg.classList.remove('d-none');
             };
             qrImg.src = data.image_url;
+
+            if (data.payment_link_url) {
+                document.getElementById('upi-payment-link-btn').href = data.payment_link_url;
+                document.getElementById('upi-payment-link-wrap').classList.remove('d-none');
+            }
 
             if ((data.mode === 'paytm' || data.mode === 'razorpay') && data.qr_id) {
                 activeQrId = data.qr_id;
@@ -848,10 +984,22 @@
                 const data = await res.json();
                 if (data.paid) {
                     stopUpiStatusPolling();
+                    setUpiLiveStatus('PAID');
                     const refText = [data.vpa, data.payment_id].filter(Boolean).join(' | ');
-                    await confirmUpiPaymentAndCheckout({ autoDetected: true, paymentRef: refText });
+                    await confirmUpiPaymentAndCheckout({
+                        autoDetected: true,
+                        paymentId: data.payment_id || '',
+                        paymentRef: refText
+                    });
+                } else if (data.status === 'FAILED') {
+                    stopUpiStatusPolling();
+                    setUpiLiveStatus('FAILED');
+                    const errBox = document.getElementById('upi-qr-error');
+                    errBox.innerText = data.failure_reason || 'Payment failed. Please retry or use another mode.';
+                    errBox.classList.remove('d-none');
                 } else if (data.status === 'EXPIRED') {
                     stopUpiStatusPolling();
+                    setUpiLiveStatus('EXPIRED');
                     const errBox = document.getElementById('upi-qr-error');
                     errBox.innerText = 'QR Code expired. Please close and generate a fresh QR.';
                     errBox.classList.remove('d-none');
@@ -875,16 +1023,18 @@
         const result = await processCheckout({
             skipUpiModal: true,
             skipAutoPrint: true,
-            clientInvoiceId: pendingUpiClientInvoiceId
+            clientInvoiceId: pendingUpiClientInvoiceId,
+            paymentId: meta.paymentId || ''
         });
 
         if (!result || !result.success) {
             upiConfirmInFlight = false;
             btnDone.disabled = false;
-            btnDone.innerHTML = '<i class="bi bi-check-circle-fill me-1"></i>Payment Done';
+            btnDone.innerHTML = '<i class="bi bi-shield-lock me-1"></i>Manual Fallback (Owner)';
             return;
         }
 
+        setUpiLiveStatus('PAID');
         playPaymentDoneChime();
 
         document.getElementById('upi-qr-step').classList.add('d-none');
@@ -974,6 +1124,7 @@
             customer_phone: custPhone,
             customer_name: custName,
             payment_mode: paymentModeSnapshot,
+            payment_id: options.paymentId || '',
             discount_amount: totals.discount,
             is_gst: document.getElementById('gst-toggle').checked
         };

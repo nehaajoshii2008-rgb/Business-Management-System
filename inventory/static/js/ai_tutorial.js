@@ -1,17 +1,17 @@
 /**
- * ISBMS AI Video Tutorial & Smart Voice Synthesis Engine
+ * VyaparSetu AI Video Tutorial & Smart Voice Synthesis Engine
  * Guarantees native Indian Hindi & Marathi TTS voice selection with zero phonetic distortion
  */
 
 const videoScript = {
-    titleEn: "🎥 ISBMS Business Management System - Complete Software Video Guide",
-    titleHi: "🎥 ISBMS बिजनेस प्रबंधन सॉफ्टवेयर - संपूर्ण वीडियो गाइड",
-    titleMr: "🎥 ISBMS बिझनेस व्यवस्थापन सॉफ्टवेअर - संपूर्ण व्हिडिओ मार्गदर्शक",
+    titleEn: "🎥 VyaparSetu - Complete Software Video Guide",
+    titleHi: "🎥 VyaparSetu - संपूर्ण वीडियो गाइड",
+    titleMr: "🎥 VyaparSetu - संपूर्ण व्हिडिओ मार्गदर्शक",
 
     narration: {
-        en: "Welcome to the official video tutorial of ISBMS Business Management System. Using this software is simple and fast. First, log into your store account securely. To start billing, press F2 on your keyboard, scan product barcodes or search item names, select Cash, UPI QR Code, or Khata, then press Ctrl+Enter to print thermal receipts. For inventory management, download our sample Excel sheet, enter your stock list, and upload over 1,000 items in just 1 second. Track customer udhaari in Digital Khata and send instant UPI payment links via WhatsApp. Finally, check your store profit margins and dead-stock capital reports in Analytics. Grow your retail store with ISBMS!",
-        hi: "नमस्ते! ISBMS बिजनेस मैनेजमेंट सिस्टम के वीडियो ट्यूटोरियल में आपका स्वागत है। इसका उपयोग करना बहुत आसान है। सबसे पहले अपने यूजरनेम और पासवर्ड से लॉगिन करें। बिलिंग के लिए F2 बटन दबाएं, बारकोड स्कैन करें और नकद या UPI चुनें। रसीद प्रिंट करने के लिए कंट्रोल और एंटर दबाएं। एक्सेल शीट से 1,000 से ज्यादा सामान 1 सेकंड में अपलोड करें। डिजिटल खाता में ग्राहकों की उधारी संभालें और व्हाट्सएप पर UPI पेमेंट लिंक भेजें। और ॲनालिटिक्स में दुकान का मुनाफा देखें। ISBMS के साथ अपनी दुकान को आसान और स्मार्ट बनाएं!",
-        mr: "नमस्कार! ISBMS बिझनेस मॅनेजमेंट सिस्टीमच्या व्हिडिओ ट्यूटोरियलमध्ये आपले स्वागत आहे. याचा वापर करणे अत्यंत सोपे आहे. सर्व प्रथम आपल्या युजरनेम आणि पासवर्डने लॉगिन करा. बिलिंगसाठी F2 बटण दाबा, बारकोड स्कॅन करा आणि रोख किंवा UPI निवडा. पावती प्रिंट करण्यासाठी कंट्रोल आणि एंटर दाबा. एक्सेल शीटवरून 1,000 पेक्षा जास्त माल 1 सेकंदात अपलोड करा. डिजिटल खात्यामध्ये ग्राहकांची उधारी सांभाळा आणि व्हॉट्सॲपवर UPI पेमेंट लिंक पाठवा. आणि ॲनालिटिक्समध्ये दुकानाचा नफा पहा. ISBMS सह तुमचे दुकान सोपे आणि स्मार्ट बनवा!"
+        en: "Welcome to the official video tutorial of VyaparSetu. Using this software is simple and fast. First, log into your store account securely. To start billing, press F2 on your keyboard, scan product barcodes or search item names, select Cash, UPI QR Code, or Khata, then press Ctrl+Enter to print thermal receipts. For inventory management, download our sample Excel sheet, enter your stock list, and upload over 1,000 items in just 1 second. Track customer udhaari in Digital Khata and send instant UPI payment links via WhatsApp. Finally, check your store profit margins and dead-stock capital reports in Analytics. Grow your retail store with VyaparSetu!",
+        hi: "नमस्ते! VyaparSetu के वीडियो ट्यूटोरियल में आपका स्वागत है। इसका उपयोग करना बहुत आसान है। सबसे पहले अपने यूजरनेम और पासवर्ड से लॉगिन करें। बिलिंग के लिए F2 बटन दबाएं, बारकोड स्कैन करें और नकद या UPI चुनें। रसीद प्रिंट करने के लिए कंट्रोल और एंटर दबाएं। एक्सेल शीट से 1,000 से ज्यादा सामान 1 सेकंड में अपलोड करें। डिजिटल खाता में ग्राहकों की उधारी संभालें और व्हाट्सएप पर UPI पेमेंट लिंक भेजें। और ॲनालिटिक्स में दुकान का मुनाफा देखें। VyaparSetu के साथ अपनी दुकान को आसान और स्मार्ट बनाएं!",
+        mr: "नमस्कार! VyaparSetu मध्ये आपले स्वागत आहे. याचा वापर करणे अत्यंत सोपे आहे. सर्व प्रथम आपल्या युजरनेम आणि पासवर्डने लॉगिन करा. बिलिंगसाठी F2 बटण दाबा, बारकोड स्कॅन करा आणि रोख किंवा UPI निवडा. पावती प्रिंट करण्यासाठी कंट्रोल आणि एंटर दाबा. एक्सेल शीटवरून 1,000 पेक्षा जास्त माल 1 सेकंदात अपलोड करा. डिजिटल खात्यामध्ये ग्राहकांची उधारी सांभाळा आणि व्हॉट्सॲपवर UPI पेमेंट लिंक पाठवा. आणि ॲनालिटिक्समध्ये दुकानाचा नफा पहा. VyaparSetu सह तुमचे दुकान सोपे आणि स्मार्ट बनवा!"
     },
 
     scenes: [
@@ -26,7 +26,7 @@ const videoScript = {
                         <div class="d-flex justify-content-between align-items-center mb-3 pb-2 border-bottom border-secondary">
                             <div class="d-flex align-items-center gap-2">
                                 <i class="bi bi-shield-lock-fill text-primary fs-4"></i>
-                                <span class="fw-bold fs-5 text-white">ISBMS Secure Store Login Portal</span>
+                                <span class="fw-bold fs-5 text-white">VyaparSetu Secure Store Login Portal</span>
                             </div>
                             <span class="badge bg-success px-3 py-2"><i class="bi bi-check-circle-fill me-1"></i>Cloud Server Active</span>
                         </div>
@@ -402,7 +402,7 @@ function playFullVideoAudio() {
     const bestVoice = findBestIndianVoice(lang);
     if (bestVoice) {
         currentUtterance.voice = bestVoice;
-        console.log(`[ISBMS Voice Engine] Selected Voice: ${bestVoice.name} (${bestVoice.lang})`);
+        console.log(`[VyapaarSetu Voice Engine] Selected Voice: ${bestVoice.name} (${bestVoice.lang})`);
     }
 
     // Scene animation timer while speech plays

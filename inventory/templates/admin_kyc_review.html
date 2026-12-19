@@ -1,0 +1,133 @@
+{% extends 'base.html' %}
+
+{% block title %}Admin KYC Review | VyaparSetu{% endblock %}
+
+{% block content %}
+<div class="row g-3">
+    <div class="col-12">
+        <div class="card card-custom p-4 bg-dark text-white border-start border-4 border-danger">
+            <div class="d-flex justify-content-between align-items-center flex-wrap gap-2">
+                <div>
+                    <h3 class="fw-bold mb-1"><i class="bi bi-shield-exclamation text-danger me-2"></i>Failed &amp; Pending KYC Review</h3>
+                    <p class="text-white-50 mb-0">Review failed/pending merchant KYC applications, reference IDs, and verification attempts.</p>
+                </div>
+                <div class="d-flex gap-2">
+                    <a href="{% url 'admin_kyc_review' %}?status=FAILED" class="btn btn-sm {% if status_filter == 'FAILED' %}btn-danger{% else %}btn-outline-light{% endif %} fw-bold">Failed Only</a>
+                    <a href="{% url 'admin_kyc_review' %}?status=PENDING" class="btn btn-sm {% if status_filter == 'PENDING' %}btn-warning text-dark{% else %}btn-outline-light{% endif %} fw-bold">Pending Only</a>
+                    <a href="{% url 'admin_kyc_review' %}?status=ALL" class="btn btn-sm {% if status_filter == 'ALL' %}btn-primary{% else %}btn-outline-light{% endif %} fw-bold">All Failed &amp; Pending</a>
+                    <a href="{% url 'admin_dashboard' %}" class="btn btn-sm btn-secondary fw-bold">Back to Admin</a>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div class="col-12">
+        <div class="card card-custom p-3">
+            <h5 class="fw-bold mb-3">Merchant KYC Queue ({{ status_filter }})</h5>
+            <div class="table-responsive">
+                <table class="table table-hover align-middle">
+                    <thead class="table-light">
+                        <tr>
+                            <th>Store &amp; Owner</th>
+                            <th>Masked PAN</th>
+                            <th>Aadhaar (Last 4)</th>
+                            <th>Provider &amp; Ref ID</th>
+                            <th>Status &amp; Reason</th>
+                            <th class="text-end">Admin Decision</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for store in kyc_stores %}
+                        <tr>
+                            <td>
+                                <div class="fw-bold">{{ store.name }}</div>
+                                <small class="text-muted">Owner: {{ store.owner_full_name|default:store.owner.username }} | Ph: {{ store.phone }}</small>
+                            </td>
+                            <td><code>{{ store.pan_masked|default:"N/A" }}</code></td>
+                            <td><code>{{ store.aadhaar_display }}</code></td>
+                            <td>
+                                <span class="badge bg-light text-dark border">{{ store.kyc_provider|default:"sandbox" }}</span>
+                                <small class="d-block text-muted">Ref: {{ store.kyc_reference_id|default:"-" }}</small>
+                            </td>
+                            <td>
+                                {% if store.kyc_status == 'FAILED' %}
+                                    <span class="badge bg-danger">Failed</span>
+                                {% else %}
+                                    <span class="badge bg-warning text-dark">Pending</span>
+                                {% endif %}
+                                <small class="d-block text-danger mt-1">{{ store.kyc_failure_reason|default:"Awaiting OTP/manual review" }}</small>
+                            </td>
+                            <td class="text-end text-nowrap">
+                                <form method="POST" action="{% url 'api_admin_verify_kyc' store.id %}" class="d-inline">
+                                    {% csrf_token %}
+                                    <input type="hidden" name="next" value="kyc_review">
+                                    <input type="hidden" name="status" value="VERIFIED">
+                                    <button type="submit" class="btn btn-sm btn-success fw-bold">
+                                        <i class="bi bi-check-circle me-1"></i>Approve
+                                    </button>
+                                </form>
+                                <form method="POST" action="{% url 'api_admin_verify_kyc' store.id %}" class="d-inline ms-1">
+                                    {% csrf_token %}
+                                    <input type="hidden" name="next" value="kyc_review">
+                                    <input type="hidden" name="status" value="FAILED">
+                                    <input type="hidden" name="failure_reason" value="Rejected after admin KYC review.">
+                                    <button type="submit" class="btn btn-sm btn-outline-danger fw-bold">
+                                        <i class="bi bi-x-circle me-1"></i>Mark Failed
+                                    </button>
+                                </form>
+                            </td>
+                        </tr>
+                        {% empty %}
+                        <tr>
+                            <td colspan="6" class="text-center py-4 text-muted">
+                                <i class="bi bi-shield-check fs-2 text-success d-block mb-1"></i>
+                                No {{ status_filter|lower }} KYC cases found.
+                            </td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <div class="col-12">
+        <div class="card card-custom p-3">
+            <h5 class="fw-bold mb-3">Recent KYC Verification Audit Log</h5>
+            <div class="table-responsive">
+                <table class="table table-sm table-hover align-middle mb-0">
+                    <thead class="table-light">
+                        <tr>
+                            <th>Time</th>
+                            <th>Store</th>
+                            <th>Attempt Type</th>
+                            <th>Masked PAN / Aadhaar</th>
+                            <th>Provider &amp; Ref</th>
+                            <th>IP</th>
+                            <th>Status / Reason</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for att in recent_attempts %}
+                        <tr>
+                            <td class="small">{{ att.created_at|date:"d M Y, h:i A" }}</td>
+                            <td class="small fw-bold">{{ att.store.name|default:"Pre-registration" }}</td>
+                            <td class="small">{{ att.get_attempt_type_display }}</td>
+                            <td class="small"><code>{{ att.pan_masked|default:"-" }}</code> / <code>{{ att.aadhaar_last4|default:"-" }}</code></td>
+                            <td class="small">{{ att.provider }} <code>{{ att.reference_id|default:"-" }}</code></td>
+                            <td class="small"><code>{{ att.ip_address }}</code></td>
+                            <td class="small">
+                                <span class="badge {% if att.status == 'SUCCESS' %}bg-success{% elif att.status == 'RATE_LIMITED' %}bg-warning text-dark{% else %}bg-danger{% endif %}">{{ att.status }}</span>
+                                <span class="text-muted ms-1">{{ att.failure_reason }}</span>
+                            </td>
+                        </tr>
+                        {% empty %}
+                        <tr><td colspan="7" class="text-center text-muted py-3">No verification attempts logged yet.</td></tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}

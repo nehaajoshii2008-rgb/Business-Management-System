@@ -24,6 +24,12 @@
                     <p class="text-white-50 mb-0">Overview of all registered shopkeeper users, login activity, merchant KYC verifications, and system-wide sales analytics.</p>
                 </div>
                 <div class="text-end d-flex align-items-center gap-2 flex-wrap">
+                    <a href="{% url 'admin_kyc_review' %}" class="btn btn-warning btn-sm fw-bold text-dark">
+                        <i class="bi bi-shield-exclamation me-1"></i>KYC Review
+                        {% if failed_kyc_count or pending_kyc_count %}
+                            <span class="badge bg-danger text-white ms-1">{{ failed_kyc_count }} Failed / {{ pending_kyc_count }} Pending</span>
+                        {% endif %}
+                    </a>
                     <a href="/admin/auth/user/" target="_blank" class="btn btn-outline-light btn-sm fw-bold">
                         <i class="bi bi-people-fill me-1"></i>Django Users Admin
                     </a>
@@ -114,16 +120,16 @@
                                     {% endif %}
                                 </td>
                                 <td><i class="bi bi-telephone me-1 text-muted"></i>{{ item.store.phone|default:"N/A" }}</td>
-                                <td><code class="text-uppercase fw-bold">{{ item.store.pan_number|default:"N/A" }}</code></td>
-                                <td><code>{{ item.store.aadhaar_number|default:"N/A" }}</code></td>
+                                <td><code class="text-uppercase fw-bold">{{ item.store.pan_masked|default:"N/A" }}</code></td>
+                                <td><code>{{ item.store.aadhaar_display|default:"N/A" }}</code></td>
                                 <td>
                                     {% if item.store %}
                                         {% if item.store.kyc_status == 'VERIFIED' %}
-                                            <span class="badge bg-success"><i class="bi bi-shield-check me-1"></i>Verified</span>
+                                            <span class="badge bg-success"><i class="bi bi-patch-check-fill me-1"></i>Verified Merchant</span>
                                         {% elif item.store.kyc_status == 'PENDING' %}
                                             <span class="badge bg-warning text-dark"><i class="bi bi-clock me-1"></i>Pending</span>
                                         {% else %}
-                                            <span class="badge bg-danger"><i class="bi bi-x-circle me-1"></i>Rejected</span>
+                                            <span class="badge bg-danger"><i class="bi bi-x-circle me-1"></i>Failed</span>
                                         {% endif %}
                                     {% else %}
                                         <span class="badge bg-secondary">N/A</span>
@@ -145,9 +151,9 @@
                                         data-address="{{ item.store.address|default:'N/A' }}"
                                         data-upi="{{ item.store.upi_id|default:'N/A' }}"
                                         data-gstin="{{ item.store.gstin|default:'N/A' }}"
-                                        data-pan="{{ item.store.pan_number|default:'N/A' }}"
-                                        data-aadhaar="{{ item.store.aadhaar_number|default:'N/A' }}"
-                                        data-kyc="{{ item.store.kyc_status|default:'N/A' }}"
+                                        data-pan="{{ item.store.pan_masked|default:'N/A' }}"
+                                        data-aadhaar="{{ item.store.aadhaar_display|default:'N/A' }}"
+                                        data-kyc="{{ item.store.kyc_status|default:'N/A' }} ({{ item.store.kyc_reference_id|default:'-' }})"
                                         data-razorpay="{% if item.store.razorpay_key_id %}Connected{% else %}Manual UPI{% endif %}"
                                         data-products="{{ item.product_count }}"
                                         data-invoices="{{ item.invoice_count }}"
@@ -159,8 +165,8 @@
                                     <form method="POST" action="{% url 'api_admin_verify_kyc' item.store.id %}" class="d-inline me-1">
                                         {% csrf_token %}
                                         {% if item.store.kyc_status == 'VERIFIED' %}
-                                            <input type="hidden" name="status" value="REJECTED">
-                                            <button type="submit" class="btn btn-sm btn-outline-warning text-dark">Suspend</button>
+                                            <input type="hidden" name="status" value="FAILED">
+                                            <button type="submit" class="btn btn-sm btn-outline-warning text-dark">Mark Failed</button>
                                         {% else %}
                                             <input type="hidden" name="status" value="VERIFIED">
                                             <button type="submit" class="btn btn-sm btn-success">Approve</button>

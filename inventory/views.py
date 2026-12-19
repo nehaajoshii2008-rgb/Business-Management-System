@@ -15,6 +15,7 @@ from datetime import timedelta, date, datetime
 
 from django.shortcuts import render, get_object_or_404, redirect
 from django.http import JsonResponse, HttpResponse
+from django.core.paginator import Paginator
 from django.db import transaction
 from django.db.models import Sum, F, Q, Count, ProtectedError
 from django.utils import timezone
@@ -23,67 +24,66 @@ from django.contrib.auth import login, logout, authenticate
 from django.contrib.auth.models import User
 from django.contrib.auth.decorators import login_required, user_passes_test
 from django.views.decorators.http import require_http_methods
-from django.views.decorators.csrf import csrf_exempt
+from django.views.decorators.csrf import csrf_exempt, ensure_csrf_cookie
+from django.core.exceptions import PermissionDenied
 import qrcode
 import openpyxl
 
-from .models import StoreProfile, Category, Product, Batch, Customer, Invoice, InvoiceItem, KhataLedger, UpiPaymentSession
+from .models import (
+    StoreProfile, Category, Product, Batch, Customer,
+    Invoice, InvoiceItem, KhataLedger, UpiPaymentSession, KycVerificationAttempt,
+    ManualPaymentAuditLog
+)
+from .services.kyc import (
+    validate_aadhaar_verhoeff,
+    validate_pan_card,
+    validate_gstin,
+    mask_pan,
+    hash_pan,
+    verify_pan_with_provider,
+    send_aadhaar_otp,
+    verify_aadhaar_otp,
+    verify_digilocker_sandbox,
+    get_kyc_provider,
+)
 
 
 # ==========================================
-# VERHOEFF & PAN CARD SECURITY CHECKSUM LOGIC
+# KYC RATE LIMITING & IP HELPERS
 # ==========================================
 
-VERHOEFF_D = [
-    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
-    [1, 2, 3, 4, 0, 6, 7, 8, 9, 5],
-    [2, 3, 4, 0, 1, 7, 8, 9, 5, 6],
-    [3, 4, 0, 1, 2, 8, 9, 5, 6, 7],
-    [4, 0, 1, 2, 3, 9, 5, 6, 7, 8],
-    [5, 9, 8, 7, 6, 0, 4, 3, 2, 1],
-    [6, 5, 9, 8, 7, 1, 0, 4, 3, 2],
-    [7, 6, 5, 9, 8, 2, 1, 0, 4, 3],
-    [8, 7, 6, 5, 9, 3, 2, 1, 0, 4],
-    [9, 8, 7, 6, 5, 4, 3, 2, 1, 0]
-]
-
-VERHOEFF_P = [
-    [0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
-    [1, 5, 7, 6, 2, 8, 3, 0, 9, 4],
-    [5, 8, 0, 3, 7, 9, 6, 1, 4, 2],
-    [8, 9, 1, 6, 0, 4, 3, 5, 2, 7],
-    [9, 4, 5, 3, 1, 2, 6, 8, 7, 0],
-    [4, 2, 8, 6, 5, 7, 3, 9, 0, 1],
-    [2, 7, 9, 3, 8, 0, 6, 4, 1, 5],
-    [7, 0, 4, 6, 9, 1, 3, 2, 5, 8]
-]
-
-def validate_aadhaar_verhoeff(number_str):
-    """Validates 12-digit Aadhaar number using official Verhoeff Checksum Algorithm."""
-    clean_num = ''.join(filter(str.isdigit, str(number_str)))
-    if len(clean_num) != 12:
-        return False
-    if clean_num[0] in ('0', '1'):
-        return False
-
-    c = 0
-    reversed_digits = [int(x) for x in reversed(clean_num)]
-    for i, digit in enumerate(reversed_digits):
-        c = VERHOEFF_D[c][VERHOEFF_P[i % 8][digit]]
-    return c == 0
+def _get_client_ip(request):
+    """Read client IP safely behind Render's proxy headers."""
+    forwarded = request.META.get('HTTP_X_FORWARDED_FOR', '')
+    if forwarded:
+        return forwarded.split(',')[0].strip()[:64]
+    return (request.META.get('REMOTE_ADDR') or '127.0.0.1')[:64]
 
 
-def validate_pan_card(pan_str):
-    """Validates 10-character Indian PAN Card format & taxpayer status character."""
-    pan_clean = str(pan_str).strip().upper()
-    if not re.match(r'^[A-Z]{5}[0-9]{4}[A-Z]{1}$', pan_clean):
-        return False, "Invalid PAN Card format. Must be 5 letters, 4 numbers, 1 letter (e.g. ABCDE1234F)."
-    
-    fourth_char = pan_clean[3]
-    valid_types = ('P', 'C', 'H', 'F', 'A', 'T', 'B', 'L', 'J', 'G')
-    if fourth_char not in valid_types:
-        return False, f"Invalid PAN Card taxpayer status character '{fourth_char}'."
-    return True, "Valid"
+def _check_kyc_rate_limit(request, store=None, limit=5, window_minutes=10):
+    """
+    Allow at most `limit` KYC verification calls within `window_minutes` per IP/store.
+    Returns (allowed: bool, retry_message: str).
+    """
+    cutoff = timezone.now() - timedelta(minutes=window_minutes)
+    ip_addr = _get_client_ip(request)
+    qs = KycVerificationAttempt.objects.filter(created_at__gte=cutoff).exclude(status='RATE_LIMITED')
+    if store is not None:
+        recent_count = qs.filter(Q(store=store) | Q(ip_address=ip_addr)).count()
+    else:
+        recent_count = qs.filter(ip_address=ip_addr).count()
+
+    if recent_count >= limit:
+        KycVerificationAttempt.objects.create(
+            store=store,
+            ip_address=ip_addr,
+            attempt_type='REGISTER_KYC',
+            status='RATE_LIMITED',
+            provider=get_kyc_provider(),
+            failure_reason=f"Exceeded {limit} attempts in {window_minutes} minutes.",
+        )
+        return False, f"Too many KYC verification attempts. Please wait {window_minutes} minutes and try again."
+    return True, ""
 
 
 def is_admin(user):
@@ -92,23 +92,24 @@ def is_admin(user):
 
 
 def get_user_store(request):
-    """Fetch or create store linked to current logged-in shopkeeper user."""
-    if request.user.is_authenticated:
-        if request.user.is_superuser or request.user.username.lower() == 'admin':
-            store, _ = StoreProfile.objects.get_or_create(id=1, defaults={'name': 'Super Admin Master Portal', 'store_type': 'GENERAL'})
-            return store
+    """Fetch or create store linked to current logged-in shopkeeper user.
+    Raises PermissionDenied for anonymous callers so no store data leaks.
+    """
+    if not request.user.is_authenticated:
+        raise PermissionDenied("Authentication required to access store data.")
 
-        store, _ = StoreProfile.objects.get_or_create(
-            owner=request.user,
-            defaults={
-                'name': f"{request.user.first_name or request.user.username}'s Store",
-                'upi_id': f"{request.user.username}@upi",
-                'phone': request.user.username if request.user.username.isdigit() else "+91 9876543210"
-            }
-        )
+    if request.user.is_superuser or request.user.username.lower() == 'admin':
+        store, _ = StoreProfile.objects.get_or_create(id=1, defaults={'name': 'Super Admin Master Portal', 'store_type': 'GENERAL'})
         return store
-    
-    store, _ = StoreProfile.objects.get_or_create(id=1)
+
+    store, _ = StoreProfile.objects.get_or_create(
+        owner=request.user,
+        defaults={
+            'name': f"{request.user.first_name or request.user.username}'s Store",
+            'upi_id': f"{request.user.username}@upi",
+            'phone': request.user.username if request.user.username.isdigit() else "+91 9876543210"
+        }
+    )
     return store
 
 
@@ -116,9 +117,9 @@ def get_user_store(request):
 # AUTHENTICATION VIEWS (SHOPKEEPER & ADMIN)
 # ==========================================
 
-@csrf_exempt
+@ensure_csrf_cookie
 def register_view(request):
-    """Shopkeeper Registration Page with Security Checks for PAN & Aadhaar."""
+    """Shopkeeper Registration Page with PAN encryption, Aadhaar OTP/last-4 storage, GSTIN check & consent."""
     if request.user.is_authenticated:
         return redirect('pos')
 
@@ -126,53 +127,425 @@ def register_view(request):
         username = request.POST.get('username', '').strip()
         password = request.POST.get('password', '').strip()
         shop_name = request.POST.get('shop_name', '').strip()
+        owner_full_name = request.POST.get('owner_full_name', '').strip()
         store_type = request.POST.get('store_type', 'GENERAL').strip()
         phone = request.POST.get('phone', '').strip()
         upi_id = request.POST.get('upi_id', '').strip()
-        gstin = request.POST.get('gstin', '').strip()
+        gstin = request.POST.get('gstin', '').strip().upper()
         pan_number = request.POST.get('pan_number', '').strip().upper()
         aadhaar_number = request.POST.get('aadhaar_number', '').strip().replace(' ', '').replace('-', '')
+        kyc_consent = request.POST.get('kyc_consent') == 'on'
 
-        if not username or not password or not shop_name:
-            return render(request, 'register.html', {'error': 'Username, Password, and Shop Name are required.'})
+        form_ctx = {
+            'form_data': {
+                'shop_name': shop_name,
+                'owner_full_name': owner_full_name,
+                'store_type': store_type,
+                'username': username,
+                'upi_id': upi_id,
+                'gstin': gstin,
+            }
+        }
 
-        # Security PAN Verification
+        if not username or not password or not shop_name or not owner_full_name:
+            return render(request, 'register.html', {**form_ctx, 'error': 'Shop Name, Owner Full Name, Username, and Password are required.'})
+
+        if not kyc_consent:
+            return render(request, 'register.html', {**form_ctx, 'error': 'Please accept the KYC verification & privacy consent checkbox to proceed.'})
+
+        # Format validations BEFORE calling any external/sandbox KYC API
         is_pan_valid, pan_msg = validate_pan_card(pan_number)
         if not is_pan_valid:
-            return render(request, 'register.html', {'error': f"PAN Security Check Failed: {pan_msg}"})
+            return render(request, 'register.html', {**form_ctx, 'error': f"PAN Format Check Failed: {pan_msg}"})
 
-        # Security Aadhaar Verhoeff Verification
         if not validate_aadhaar_verhoeff(aadhaar_number):
-            return render(request, 'register.html', {'error': "Aadhaar Security Verification Failed: Invalid 12-digit Aadhaar checksum format."})
+            return render(request, 'register.html', {**form_ctx, 'error': "Aadhaar Format Check Failed: Invalid 12-digit Aadhaar checksum."})
+
+        is_gst_valid, gst_msg = validate_gstin(gstin)
+        if not is_gst_valid:
+            return render(request, 'register.html', {**form_ctx, 'error': f"GSTIN Check Failed: {gst_msg}"})
 
         if User.objects.filter(username=username).exists():
-            return render(request, 'register.html', {'error': 'Username/Mobile number already registered. Please login.'})
+            return render(request, 'register.html', {**form_ctx, 'error': 'Username/Mobile number already registered. Please login.'})
 
-        user = User.objects.create_user(
-            username=username,
-            password=password,
-            first_name=shop_name
+        # Extract only last 4 digits of Aadhaar; never store or log the full 12 digits
+        aadhaar_last4 = aadhaar_number[-4:]
+        aadhaar_number = ''
+
+        allowed, rate_msg = _check_kyc_rate_limit(request)
+        if not allowed:
+            return render(request, 'register.html', {**form_ctx, 'error': rate_msg})
+
+        pan_res = verify_pan_with_provider(pan_number, owner_full_name)
+        ip_addr = _get_client_ip(request)
+        masked_pan = mask_pan(pan_number)
+        pan_digest = hash_pan(pan_number)
+
+        # Check if user already completed Aadhaar OTP / DigiLocker in the current browser session
+        session_aadhaar = request.session.get('kyc_aadhaar_verified') or {}
+        aadhaar_verified_now = (
+            session_aadhaar.get('verified') is True
+            and session_aadhaar.get('last4') == aadhaar_last4
         )
 
-        StoreProfile.objects.create(
-            owner=user,
-            name=shop_name,
-            store_type=store_type,
-            phone=phone or username,
-            upi_id=upi_id or f"{username}@upi",
-            gstin=gstin,
-            pan_number=pan_number,
-            aadhaar_number=aadhaar_number,
-            kyc_status='VERIFIED'
-        )
+        if not pan_res.get('verified'):
+            kyc_status = 'FAILED'
+            failure_reason = pan_res.get('reason') or 'PAN verification failed.'
+            ref_id = pan_res.get('reference_id') or ''
+            verified_at = None
+        elif aadhaar_verified_now:
+            kyc_status = 'VERIFIED'
+            failure_reason = ''
+            ref_id = f"{pan_res.get('reference_id')} | {session_aadhaar.get('reference_id', '')}".strip(' |')
+            verified_at = timezone.now()
+        else:
+            kyc_status = 'PENDING'
+            failure_reason = ''
+            ref_id = pan_res.get('reference_id') or ''
+            verified_at = None
 
+        with transaction.atomic():
+            user = User.objects.create_user(
+                username=username,
+                password=password,
+                first_name=shop_name
+            )
+
+            store = StoreProfile(
+                owner=user,
+                name=shop_name,
+                owner_full_name=owner_full_name,
+                store_type=store_type,
+                phone=phone or username,
+                upi_id=upi_id or f"{username}@upi",
+                gstin=gstin,
+                aadhaar_last4=aadhaar_last4,
+                kyc_status=kyc_status,
+                kyc_provider=pan_res.get('provider', get_kyc_provider()),
+                kyc_reference_id=ref_id,
+                kyc_failure_reason=failure_reason,
+                kyc_consent_given=True,
+                kyc_consent_at=timezone.now(),
+                kyc_verified_at=verified_at,
+            )
+            store.set_pan(pan_number)
+            store.save()
+
+            KycVerificationAttempt.objects.create(
+                store=store,
+                ip_address=ip_addr,
+                attempt_type='REGISTER_KYC',
+                status='FAILED' if kyc_status == 'FAILED' else 'SUCCESS',
+                pan_masked=masked_pan,
+                aadhaar_last4=aadhaar_last4,
+                provider=store.kyc_provider,
+                reference_id=ref_id,
+                failure_reason=failure_reason,
+            )
+
+        request.session.pop('kyc_aadhaar_verified', None)
         login(request, user)
+        if kyc_status in ('PENDING', 'FAILED'):
+            return redirect('kyc_verify')
         return redirect('pos')
 
-    return render(request, 'register.html')
+    return render(request, 'register.html', {'kyc_provider': get_kyc_provider()})
 
 
-@csrf_exempt
+@require_http_methods(["POST"])
+def api_kyc_send_otp(request):
+    """Rate-limited endpoint to validate Aadhaar (Verhoeff) and send OTP without storing full Aadhaar."""
+    store = get_user_store(request) if request.user.is_authenticated and not is_admin(request.user) else None
+    allowed, rate_msg = _check_kyc_rate_limit(request, store=store)
+    if not allowed:
+        return JsonResponse({'error': rate_msg}, status=429)
+
+    try:
+        data = json.loads(request.body or '{}')
+    except json.JSONDecodeError:
+        return JsonResponse({'error': 'Invalid JSON payload'}, status=400)
+
+    aadhaar_raw = str(data.get('aadhaar_number', '')).strip().replace(' ', '').replace('-', '')
+    ip_addr = _get_client_ip(request)
+    res = send_aadhaar_otp(aadhaar_raw)
+    aadhaar_raw = ''  # Clear immediately from local scope
+
+    KycVerificationAttempt.objects.create(
+        store=store,
+        ip_address=ip_addr,
+        attempt_type='AADHAAR_OTP_SEND',
+        status='SUCCESS' if res.get('success') else 'FAILED',
+        aadhaar_last4=res.get('last4', ''),
+        provider=res.get('provider', 'sandbox'),
+        reference_id=res.get('txn_id', ''),
+        failure_reason=res.get('reason', ''),
+    )
+
+    if not res.get('success'):
+        return JsonResponse({'error': res.get('reason') or 'Failed to send Aadhaar OTP'}, status=400)
+
+    request.session['kyc_otp_pending'] = {
+        'txn_id': res['txn_id'],
+        'last4': res['last4'],
+        'provider': res['provider'],
+    }
+    resp_payload = {
+        'success': True,
+        'txn_id': res['txn_id'],
+        'last4': res['last4'],
+        'provider': res['provider'],
+        'message': f"OTP sent for Aadhaar ending in {res['last4']}.",
+    }
+    if res.get('demo_otp'):
+        resp_payload['demo_otp_hint'] = f"Sandbox Demo OTP: {res['demo_otp']}"
+    return JsonResponse(resp_payload)
+
+
+@require_http_methods(["POST"])
+def api_kyc_verify_otp(request):
+    """Rate-limited endpoint to verify Aadhaar OTP and optionally complete logged-in shop KYC."""
+    store = get_user_store(request) if request.user.is_authenticated and not is_admin(request.user) else None
+    allowed, rate_msg = _check_kyc_rate_limit(request, store=store)
+    if not allowed:
+        return JsonResponse({'error': rate_msg}, status=429)
+
+    try:
+        data = json.loads(request.body or '{}')
+    except json.JSONDecodeError:
+        return JsonResponse({'error': 'Invalid JSON payload'}, status=400)
+
+    otp_code = str(data.get('otp', '')).strip()
+    pending = request.session.get('kyc_otp_pending') or {}
+    txn_id = str(data.get('txn_id') or pending.get('txn_id') or '').strip()
+    last4 = str(pending.get('last4') or (store.aadhaar_last4 if store else '')).strip()
+
+    if not txn_id or not last4:
+        return JsonResponse({'error': 'Please send an Aadhaar OTP first.'}, status=400)
+
+    res = verify_aadhaar_otp(txn_id, otp_code, last4)
+    ip_addr = _get_client_ip(request)
+    ok = bool(res.get('success') and res.get('verified'))
+
+    KycVerificationAttempt.objects.create(
+        store=store,
+        ip_address=ip_addr,
+        attempt_type='AADHAAR_OTP_VERIFY',
+        status='SUCCESS' if ok else 'FAILED',
+        pan_masked=store.pan_masked if store else '',
+        aadhaar_last4=last4,
+        provider=res.get('provider', 'sandbox'),
+        reference_id=res.get('reference_id', ''),
+        failure_reason=res.get('reason', ''),
+    )
+
+    if not ok:
+        if store:
+            store.kyc_status = 'FAILED'
+            store.kyc_failure_reason = res.get('reason') or 'Aadhaar OTP verification failed.'
+            store.save(update_fields=['kyc_status', 'kyc_failure_reason'])
+        return JsonResponse({'error': res.get('reason') or 'Aadhaar OTP verification failed.'}, status=400)
+
+    request.session['kyc_aadhaar_verified'] = {
+        'verified': True,
+        'last4': last4,
+        'reference_id': res.get('reference_id', ''),
+    }
+    request.session.pop('kyc_otp_pending', None)
+
+    if store:
+        # Also confirm PAN + owner name before marking VERIFIED
+        raw_pan = str(data.get('pan_number', '')).strip().upper() or store.get_pan_decrypted()
+        owner_name = str(data.get('owner_full_name', '')).strip() or store.owner_full_name
+        pan_res = verify_pan_with_provider(raw_pan, owner_name)
+        if pan_res.get('verified'):
+            if raw_pan:
+                store.set_pan(raw_pan)
+            store.owner_full_name = owner_name
+            store.aadhaar_last4 = last4
+            store.kyc_status = 'VERIFIED'
+            store.kyc_failure_reason = ''
+            store.kyc_provider = res.get('provider', get_kyc_provider())
+            store.kyc_reference_id = f"{pan_res.get('reference_id')} | {res.get('reference_id')}".strip(' |')
+            store.kyc_verified_at = timezone.now()
+            store.save()
+        else:
+            store.kyc_status = 'FAILED'
+            store.kyc_failure_reason = pan_res.get('reason') or 'PAN verification failed.'
+            store.save(update_fields=['kyc_status', 'kyc_failure_reason'])
+            return JsonResponse({'error': store.kyc_failure_reason}, status=400)
+
+    return JsonResponse({
+        'success': True,
+        'verified': True,
+        'last4': last4,
+        'reference_id': res.get('reference_id', ''),
+        'message': f"Aadhaar (XXXX-XXXX-{last4}) verified successfully!",
+    })
+
+
+@require_http_methods(["POST"])
+def api_kyc_digilocker(request):
+    """Sandbox DigiLocker verification option (rate-limited, never stores full Aadhaar)."""
+    store = get_user_store(request) if request.user.is_authenticated and not is_admin(request.user) else None
+    allowed, rate_msg = _check_kyc_rate_limit(request, store=store)
+    if not allowed:
+        return JsonResponse({'error': rate_msg}, status=429)
+
+    try:
+        data = json.loads(request.body or '{}')
+    except json.JSONDecodeError:
+        return JsonResponse({'error': 'Invalid JSON payload'}, status=400)
+
+    auth_code = str(data.get('auth_code', '')).strip()
+    owner_name = str(data.get('owner_full_name', '')).strip() or (store.owner_full_name if store else '')
+    aadhaar_raw = str(data.get('aadhaar_number', '')).strip().replace(' ', '').replace('-', '')
+    last4 = aadhaar_raw[-4:] if validate_aadhaar_verhoeff(aadhaar_raw) else (store.aadhaar_last4 if store else '')
+    aadhaar_raw = ''
+
+    if not last4:
+        return JsonResponse({'error': 'Enter a valid 12-digit Aadhaar number before DigiLocker verification.'}, status=400)
+
+    res = verify_digilocker_sandbox(auth_code, owner_name)
+    ok = bool(res.get('success') and res.get('verified'))
+    KycVerificationAttempt.objects.create(
+        store=store,
+        ip_address=_get_client_ip(request),
+        attempt_type='DIGILOCKER',
+        status='SUCCESS' if ok else 'FAILED',
+        pan_masked=store.pan_masked if store else '',
+        aadhaar_last4=last4,
+        provider=res.get('provider', 'sandbox_digilocker'),
+        reference_id=res.get('reference_id', ''),
+        failure_reason=res.get('reason', ''),
+    )
+    if not ok:
+        if store:
+            store.kyc_status = 'FAILED'
+            store.kyc_failure_reason = res.get('reason') or 'DigiLocker verification failed.'
+            store.save(update_fields=['kyc_status', 'kyc_failure_reason'])
+        return JsonResponse({'error': res.get('reason') or 'DigiLocker verification failed.'}, status=400)
+
+    request.session['kyc_aadhaar_verified'] = {
+        'verified': True,
+        'last4': last4,
+        'reference_id': res.get('reference_id', ''),
+    }
+    if store:
+        raw_pan = store.get_pan_decrypted()
+        pan_res = verify_pan_with_provider(raw_pan, owner_name)
+        if pan_res.get('verified'):
+            store.owner_full_name = owner_name
+            store.aadhaar_last4 = last4
+            store.kyc_status = 'VERIFIED'
+            store.kyc_failure_reason = ''
+            store.kyc_provider = 'sandbox_digilocker'
+            store.kyc_reference_id = f"{pan_res.get('reference_id')} | {res.get('reference_id')}".strip(' |')
+            store.kyc_verified_at = timezone.now()
+            store.save()
+        else:
+            store.kyc_status = 'FAILED'
+            store.kyc_failure_reason = pan_res.get('reason') or 'PAN verification failed.'
+            store.save(update_fields=['kyc_status', 'kyc_failure_reason'])
+            return JsonResponse({'error': store.kyc_failure_reason}, status=400)
+
+    return JsonResponse({
+        'success': True,
+        'verified': True,
+        'last4': last4,
+        'reference_id': res.get('reference_id', ''),
+        'message': 'DigiLocker KYC verified successfully!',
+    })
+
+
+@login_required
+def kyc_verify_view(request):
+    """Merchant KYC Status & Re-verification page for logged-in shopkeepers."""
+    store = get_user_store(request)
+    if request.method == 'POST':
+        allowed, rate_msg = _check_kyc_rate_limit(request, store=store)
+        if not allowed:
+            messages.error(request, rate_msg)
+            return redirect('kyc_verify')
+
+        owner_full_name = request.POST.get('owner_full_name', '').strip() or store.owner_full_name
+        pan_number = request.POST.get('pan_number', '').strip().upper() or store.get_pan_decrypted()
+        gstin = request.POST.get('gstin', '').strip().upper()
+        aadhaar_raw = request.POST.get('aadhaar_number', '').strip().replace(' ', '').replace('-', '')
+        consent = request.POST.get('kyc_consent') == 'on' or store.kyc_consent_given
+
+        if not consent:
+            messages.error(request, 'Please accept the KYC consent checkbox.')
+            return redirect('kyc_verify')
+
+        is_pan_ok, pan_msg = validate_pan_card(pan_number)
+        if not is_pan_ok:
+            messages.error(request, pan_msg)
+            return redirect('kyc_verify')
+
+        is_gst_ok, gst_msg = validate_gstin(gstin)
+        if not is_gst_ok:
+            messages.error(request, gst_msg)
+            return redirect('kyc_verify')
+
+        if aadhaar_raw:
+            if not validate_aadhaar_verhoeff(aadhaar_raw):
+                messages.error(request, 'Invalid 12-digit Aadhaar number (Verhoeff checksum failed).')
+                return redirect('kyc_verify')
+            store.aadhaar_last4 = aadhaar_raw[-4:]
+            aadhaar_raw = ''
+
+        pan_res = verify_pan_with_provider(pan_number, owner_full_name)
+        store.owner_full_name = owner_full_name
+        store.gstin = gstin
+        store.set_pan(pan_number)
+        store.kyc_consent_given = True
+        if not store.kyc_consent_at:
+            store.kyc_consent_at = timezone.now()
+        store.kyc_provider = pan_res.get('provider', get_kyc_provider())
+
+        if not pan_res.get('verified'):
+            store.kyc_status = 'FAILED'
+            store.kyc_failure_reason = pan_res.get('reason') or 'PAN/Name verification failed.'
+            store.kyc_reference_id = pan_res.get('reference_id') or ''
+            store.save()
+            KycVerificationAttempt.objects.create(
+                store=store,
+                ip_address=_get_client_ip(request),
+                attempt_type='PAN_CHECK',
+                status='FAILED',
+                pan_masked=store.pan_masked,
+                aadhaar_last4=store.aadhaar_last4,
+                provider=store.kyc_provider,
+                reference_id=store.kyc_reference_id,
+                failure_reason=store.kyc_failure_reason,
+            )
+            messages.error(request, f"KYC Failed: {store.kyc_failure_reason}")
+        else:
+            store.kyc_status = 'PENDING' if store.kyc_status != 'VERIFIED' else 'VERIFIED'
+            store.kyc_failure_reason = ''
+            store.kyc_reference_id = pan_res.get('reference_id') or ''
+            store.save()
+            KycVerificationAttempt.objects.create(
+                store=store,
+                ip_address=_get_client_ip(request),
+                attempt_type='PAN_CHECK',
+                status='SUCCESS',
+                pan_masked=store.pan_masked,
+                aadhaar_last4=store.aadhaar_last4,
+                provider=store.kyc_provider,
+                reference_id=store.kyc_reference_id,
+            )
+            messages.success(request, 'PAN details verified! Now verify Aadhaar OTP or DigiLocker below to earn the Verified Merchant badge.')
+        return redirect('kyc_verify')
+
+    attempts = KycVerificationAttempt.objects.filter(store=store)[:10]
+    return render(request, 'kyc_verify.html', {
+        'store': store,
+        'attempts': attempts,
+        'kyc_provider': get_kyc_provider(),
+    })
+
+
 def login_view(request):
     """Regular Shopkeeper Login Page."""
     if request.user.is_authenticated:
@@ -197,11 +570,10 @@ def login_view(request):
     return render(request, 'login.html')
 
 
-@csrf_exempt
 def admin_login_view(request):
     """
     Dedicated Super Admin Login Page.
-    Allows Super Admin ('Admin' / 'Admin@123').
+    Checks real Django password instead of unconditionally resetting it.
     """
     if request.user.is_authenticated and is_admin(request.user):
         return redirect('admin_dashboard')
@@ -210,22 +582,21 @@ def admin_login_view(request):
         username = request.POST.get('username', '').strip()
         password = request.POST.get('password', '').strip()
 
-        # Check for Super Admin Username 'Admin' (case-insensitive)
-        if username.lower() == 'admin':
-            admin_user = User.objects.filter(username__iexact='admin').first()
-            if not admin_user:
-                admin_user = User.objects.create_superuser(username='Admin', email='admin@vyapaarsetu.local', password=password or 'Admin@123')
-            else:
-                admin_user.set_password(password or 'Admin@123')
-                admin_user.is_staff = True
-                admin_user.is_superuser = True
-                admin_user.save()
+        # Bootstrap initial Admin user only if no Admin account exists yet
+        if username.lower() == 'admin' and not User.objects.filter(username__iexact='admin').exists():
+            default_pw = os.environ.get('ADMIN_DEFAULT_PASSWORD', 'Admin@123')
+            if password == default_pw:
+                admin_user = User.objects.create_superuser(
+                    username='Admin',
+                    email='admin@vyapaarsetu.local',
+                    password=default_pw,
+                )
+                login(request, admin_user)
+                return redirect('admin_dashboard')
 
-            # Directly authenticate and log in admin_user
-            login(request, admin_user)
-            return redirect('admin_dashboard')
-
-        user = authenticate(request, username=username, password=password)
+        matched = User.objects.filter(username__iexact=username).first()
+        lookup_username = matched.username if matched else username
+        user = authenticate(request, username=lookup_username, password=password)
         if user is not None and (user.is_superuser or user.is_staff):
             login(request, user)
             return redirect('admin_dashboard')
@@ -273,8 +644,9 @@ def admin_dashboard(request):
             | Q(email__icontains=query)
             | Q(first_name__icontains=query)
             | Q(store__name__icontains=query)
+            | Q(store__owner_full_name__icontains=query)
             | Q(store__phone__icontains=query)
-            | Q(store__pan_number__icontains=query)
+            | Q(store__pan_masked__icontains=query)
         )
 
     stores_data = []
@@ -305,15 +677,41 @@ def admin_dashboard(request):
             'revenue': rev,
         })
 
+    failed_kyc_count = StoreProfile.objects.filter(kyc_status='FAILED').exclude(owner__username__iexact='admin').count()
+    pending_kyc_count = StoreProfile.objects.filter(kyc_status='PENDING', owner__isnull=False).exclude(owner__username__iexact='admin').count()
+
     context = {
         'stores_data': stores_data,
         'total_stores': len(stores_data),
         'total_system_revenue': total_system_revenue,
         'total_system_invoices': total_system_invoices,
         'total_system_products': total_system_products,
+        'failed_kyc_count': failed_kyc_count,
+        'pending_kyc_count': pending_kyc_count,
         'query': query,
     }
     return render(request, 'admin_dashboard.html', context)
+
+
+@user_passes_test(is_admin)
+def admin_kyc_review(request):
+    """Dedicated Admin page to review failed and pending merchant KYC cases."""
+    status_filter = request.GET.get('status', 'FAILED').upper()
+    if status_filter not in ('FAILED', 'PENDING', 'ALL'):
+        status_filter = 'FAILED'
+
+    stores_qs = StoreProfile.objects.filter(owner__isnull=False).exclude(owner__username__iexact='admin').select_related('owner')
+    if status_filter == 'ALL':
+        stores_qs = stores_qs.filter(kyc_status__in=['FAILED', 'PENDING'])
+    else:
+        stores_qs = stores_qs.filter(kyc_status=status_filter)
+
+    recent_attempts = KycVerificationAttempt.objects.select_related('store')[:30]
+    return render(request, 'admin_kyc_review.html', {
+        'kyc_stores': stores_qs.order_by('-updated_at'),
+        'recent_attempts': recent_attempts,
+        'status_filter': status_filter,
+    })
 
 
 def _delete_user_and_store_cascade(user=None, store=None):
@@ -336,11 +734,26 @@ def _delete_user_and_store_cascade(user=None, store=None):
 @user_passes_test(is_admin)
 @require_http_methods(["POST"])
 def api_admin_verify_kyc(request, store_id):
-    """Admin toggle KYC status for a shopkeeper store."""
+    """Admin approve or mark failed KYC status for a shopkeeper store."""
     store = get_object_or_404(StoreProfile, id=store_id)
-    status = request.POST.get('status', 'VERIFIED')
+    status = request.POST.get('status', 'VERIFIED').upper()
+    if status == 'REJECTED':
+        status = 'FAILED'
+    if status not in ('VERIFIED', 'PENDING', 'FAILED'):
+        status = 'FAILED'
+    reason = request.POST.get('failure_reason', '').strip()
+
     store.kyc_status = status
+    if status == 'VERIFIED':
+        store.kyc_failure_reason = ''
+        store.kyc_verified_at = timezone.now()
+    elif status == 'FAILED':
+        store.kyc_failure_reason = reason or store.kyc_failure_reason or 'Marked as failed during Admin KYC review.'
     store.save()
+
+    next_url = request.POST.get('next', '').strip()
+    if next_url == 'kyc_review':
+        return redirect('admin_kyc_review')
     return redirect('admin_dashboard')
 
 
@@ -386,11 +799,12 @@ def api_admin_delete_all_users(request):
 
 def landing_page_view(request):
     """Sleek SaaS Public Landing Page."""
-    store = get_user_store(request)
+    store = get_user_store(request) if request.user.is_authenticated else None
     return render(request, 'landing.html', {'store': store})
 
 
 @login_required
+@ensure_csrf_cookie
 def pos_view(request):
     """Render POS Billing interface for logged-in shopkeeper."""
     store = get_user_store(request)
@@ -452,9 +866,11 @@ def api_product_search(request):
             'sku': prod.sku,
             'name': prod.name,
             'unit': prod.unit,
+            'pack_size': float(prod.effective_pack_size),
             'hsn_code': prod.hsn_code,
             'gst_rate': float(prod.gst_rate),
-            'total_stock': prod.total_stock,
+            'total_stock': int(prod.total_packs) if prod.effective_pack_size > 1 else prod.total_stock,
+            'raw_stock': prod.total_stock,
             'is_low_stock': prod.is_low_stock,
             'selling_price': selling_price,
             'mrp': mrp,
@@ -464,7 +880,166 @@ def api_product_search(request):
     return JsonResponse({'products': results})
 
 
-@csrf_exempt
+def _create_invoice_from_payload(store, data, user=None):
+    """
+    Create an Invoice atomically and idempotently from a checkout payload.
+    Shared by POS checkout and the automated Razorpay webhook handler.
+    """
+    client_invoice_id = str(data.get('client_invoice_id') or uuid.uuid4())
+
+    with transaction.atomic():
+        existing_invoice = Invoice.objects.select_for_update().filter(
+            store=store, client_invoice_id=client_invoice_id
+        ).first()
+        if existing_invoice:
+            return existing_invoice, True
+
+        items_data = data.get('items', [])
+        if not items_data:
+            raise ValueError('Cannot process invoice with empty cart')
+
+        customer_phone = str(data.get('customer_phone', '')).strip()
+        customer_name = str(data.get('customer_name', 'Walk-in Customer')).strip()
+        payment_mode = str(data.get('payment_mode', 'CASH')).strip().upper()
+        discount_amount = Decimal(str(data.get('discount_amount', 0) or 0))
+        is_gst = bool(data.get('is_gst', True))
+        synced_from_offline = bool(data.get('synced_from_offline', False))
+        payment_id = str(data.get('payment_id') or '').strip()
+
+        # If a verified UPI session exists for this client_invoice_id, pull its gateway payment_id
+        upi_session = UpiPaymentSession.objects.select_for_update().filter(
+            store=store, client_invoice_id=client_invoice_id
+        ).first()
+        if upi_session and upi_session.razorpay_payment_id and not payment_id:
+            payment_id = upi_session.razorpay_payment_id
+
+        customer = None
+        if customer_phone:
+            customer, _ = Customer.objects.get_or_create(
+                store=store,
+                phone=customer_phone,
+                defaults={'name': customer_name or 'Valued Customer'}
+            )
+
+        today_str = timezone.now().strftime('%Y%m%d')
+        daily_count = Invoice.objects.filter(store=store, created_at__date=timezone.now().date()).count() + 1
+        invoice_number = f"INV-{today_str}-{daily_count:04d}"
+
+        invoice = Invoice.objects.create(
+            store=store,
+            client_invoice_id=client_invoice_id,
+            invoice_number=invoice_number,
+            customer=customer,
+            payment_mode=payment_mode,
+            discount_amount=discount_amount,
+            is_gst=is_gst,
+            synced_from_offline=synced_from_offline,
+            created_by=user if (user and getattr(user, 'is_authenticated', False)) else None,
+        )
+
+        calculated_subtotal = Decimal('0.00')
+        calculated_tax = Decimal('0.00')
+        calculated_grand_total = Decimal('0.00')
+
+        for item in items_data:
+            product_id = item['product_id']
+            quantity = int(item['quantity'])
+            batch_id = item.get('batch_id')
+
+            product = Product.objects.get(id=product_id, store=store)
+            # Convert sold packs/bottles into raw stock units (e.g. 1 bottle * 100 ml = 100 ml)
+            deduct_units = max(1, int((Decimal(quantity) * product.effective_pack_size).quantize(Decimal('1'))))
+
+            batch = None
+            if batch_id:
+                batch = Batch.objects.select_for_update().get(id=batch_id, product=product)
+            else:
+                batch = Batch.objects.select_for_update().filter(
+                    product=product, current_stock__gte=deduct_units
+                ).order_by('expiry_date', 'created_at').first()
+
+            if not batch or batch.current_stock < deduct_units:
+                avail_packs = int(Decimal(batch.current_stock) / product.effective_pack_size) if batch else 0
+                raise ValueError(f"Insufficient stock for {product.name}. Available: {avail_packs} {product.unit}")
+
+            unit_price = Decimal(str(item['unit_price'])) if item.get('unit_price') is not None else batch.selling_price
+            batch.current_stock -= deduct_units
+            batch.save()
+
+            gst_rate = product.gst_rate if is_gst else Decimal('0.00')
+            line_raw_total = unit_price * quantity
+
+            if is_gst and gst_rate > 0:
+                item_tax = line_raw_total * (gst_rate / (Decimal('100.00') + gst_rate))
+            else:
+                item_tax = Decimal('0.00')
+
+            calculated_subtotal += line_raw_total - item_tax
+            calculated_tax += item_tax
+            calculated_grand_total += line_raw_total
+
+            InvoiceItem.objects.create(
+                invoice=invoice,
+                product=product,
+                batch=batch,
+                quantity=quantity,
+                unit_price=unit_price,
+                cost_price=batch.cost_price,
+                gst_rate=gst_rate,
+                tax_amount=item_tax,
+                total_amount=line_raw_total
+            )
+
+        final_grand_total = max(Decimal('0.00'), calculated_grand_total - discount_amount)
+        invoice.subtotal = calculated_subtotal
+        invoice.tax_amount = calculated_tax
+        invoice.grand_total = final_grand_total
+
+        if payment_mode == 'KHATA':
+            if not customer:
+                raise ValueError("Customer phone number is required for Digital Khata billing.")
+
+            invoice.amount_paid = Decimal('0.00')
+            invoice.khata_amount = final_grand_total
+            invoice.status = 'PENDING'
+            invoice.payment_id = payment_id or f"KHATA-{invoice.invoice_number}"
+            invoice.payment_timestamp = None
+
+            customer.khata_balance = F('khata_balance') + final_grand_total
+            customer.save()
+            customer.refresh_from_db()
+
+            KhataLedger.objects.create(
+                customer=customer,
+                entry_type='DEBIT',
+                amount=final_grand_total,
+                invoice=invoice,
+                payment_mode='KHATA',
+                notes=f"Invoice #{invoice.invoice_number} Udhaari",
+                created_by=user if (user and getattr(user, 'is_authenticated', False)) else None,
+            )
+        else:
+            invoice.amount_paid = final_grand_total
+            invoice.khata_amount = Decimal('0.00')
+            invoice.status = 'PAID'
+            invoice.payment_id = payment_id or f"{payment_mode}-{invoice.invoice_number}"
+            invoice.payment_timestamp = (upi_session.paid_at if (upi_session and upi_session.paid_at) else timezone.now())
+
+        invoice.save()
+
+        if upi_session and not upi_session.invoice_id:
+            upi_session.invoice = invoice
+            upi_session.save(update_fields=['invoice'])
+
+        # Link any unlinked manual audit log created just before invoice generation
+        ManualPaymentAuditLog.objects.filter(
+            store=store, client_invoice_id=client_invoice_id, invoice__isnull=True
+        ).update(invoice=invoice)
+
+        return invoice, False
+
+
+@login_required
 @require_http_methods(["POST"])
 def api_create_invoice(request):
     """
@@ -477,154 +1052,21 @@ def api_create_invoice(request):
     except json.JSONDecodeError:
         return JsonResponse({'error': 'Invalid JSON format'}, status=400)
 
-    client_invoice_id = data.get('client_invoice_id')
-    if not client_invoice_id:
-        client_invoice_id = str(uuid.uuid4())
-
-    existing_invoice = Invoice.objects.filter(store=store, client_invoice_id=client_invoice_id).first()
-    if existing_invoice:
+    try:
+        invoice, was_idempotent = _create_invoice_from_payload(store, data, user=request.user)
         return JsonResponse({
             'success': True,
-            'idempotent': True,
-            'invoice_id': existing_invoice.id,
-            'invoice_number': existing_invoice.invoice_number,
-            'grand_total': float(existing_invoice.grand_total),
-            'status': existing_invoice.status,
-            'message': 'Invoice previously synced'
+            'idempotent': was_idempotent,
+            'invoice_id': invoice.id,
+            'invoice_number': invoice.invoice_number,
+            'grand_total': float(invoice.grand_total),
+            'payment_mode': invoice.payment_mode,
+            'payment_id': invoice.payment_id,
+            'payment_timestamp': invoice.payment_timestamp.isoformat() if invoice.payment_timestamp else None,
+            'status': invoice.status,
+            'customer_khata_balance': float(invoice.customer.khata_balance) if invoice.customer else 0.0,
+            'message': 'Invoice previously synced' if was_idempotent else 'Invoice generated successfully'
         })
-
-    items_data = data.get('items', [])
-    if not items_data:
-        return JsonResponse({'error': 'Cannot process invoice with empty cart'}, status=400)
-
-    customer_phone = data.get('customer_phone', '').strip()
-    customer_name = data.get('customer_name', 'Walk-in Customer').strip()
-    payment_mode = data.get('payment_mode', 'CASH')
-    discount_amount = Decimal(str(data.get('discount_amount', 0)))
-    is_gst = data.get('is_gst', True)
-    synced_from_offline = data.get('synced_from_offline', False)
-
-    try:
-        with transaction.atomic():
-            customer = None
-            if customer_phone:
-                customer, _ = Customer.objects.get_or_create(
-                    store=store,
-                    phone=customer_phone,
-                    defaults={'name': customer_name or 'Valued Customer'}
-                )
-
-            today_str = timezone.now().strftime('%Y%m%d')
-            daily_count = Invoice.objects.filter(store=store, created_at__date=timezone.now().date()).count() + 1
-            invoice_number = f"INV-{today_str}-{daily_count:04d}"
-
-            invoice = Invoice.objects.create(
-                store=store,
-                client_invoice_id=client_invoice_id,
-                invoice_number=invoice_number,
-                customer=customer,
-                payment_mode=payment_mode,
-                discount_amount=discount_amount,
-                is_gst=is_gst,
-                synced_from_offline=synced_from_offline,
-                created_by=request.user if request.user.is_authenticated else None,
-            )
-
-            calculated_subtotal = Decimal('0.00')
-            calculated_tax = Decimal('0.00')
-            calculated_grand_total = Decimal('0.00')
-
-            for item in items_data:
-                product_id = item['product_id']
-                quantity = int(item['quantity'])
-                unit_price = Decimal(str(item['unit_price']))
-                batch_id = item.get('batch_id')
-
-                product = Product.objects.get(id=product_id, store=store)
-
-                batch = None
-                if batch_id:
-                    batch = Batch.objects.select_for_update().get(id=batch_id, product=product)
-                else:
-                    batch = Batch.objects.select_for_update().filter(
-                        product=product, current_stock__gt=0
-                    ).order_by('expiry_date', 'created_at').first()
-
-                if not batch or batch.current_stock < quantity:
-                    raise ValueError(f"Insufficient stock for {product.name}. Available: {batch.current_stock if batch else 0}")
-
-                batch.current_stock -= quantity
-                batch.save()
-
-                gst_rate = product.gst_rate if is_gst else Decimal('0.00')
-                line_raw_total = unit_price * quantity
-                
-                if is_gst and gst_rate > 0:
-                    tax_per_unit = line_raw_total * (gst_rate / (Decimal('100.00') + gst_rate))
-                    item_tax = tax_per_unit
-                else:
-                    item_tax = Decimal('0.00')
-
-                calculated_subtotal += line_raw_total - item_tax
-                calculated_tax += item_tax
-                calculated_grand_total += line_raw_total
-
-                InvoiceItem.objects.create(
-                    invoice=invoice,
-                    product=product,
-                    batch=batch,
-                    quantity=quantity,
-                    unit_price=unit_price,
-                    cost_price=batch.cost_price,
-                    gst_rate=gst_rate,
-                    tax_amount=item_tax,
-                    total_amount=line_raw_total
-                )
-
-            final_grand_total = max(Decimal('0.00'), calculated_grand_total - discount_amount)
-            invoice.subtotal = calculated_subtotal
-            invoice.tax_amount = calculated_tax
-            invoice.grand_total = final_grand_total
-
-            if payment_mode == 'KHATA':
-                if not customer:
-                    raise ValueError("Customer phone number is required for Digital Khata billing.")
-
-                invoice.amount_paid = Decimal('0.00')
-                invoice.khata_amount = final_grand_total
-                invoice.status = 'PENDING'
-                
-                customer.khata_balance = F('khata_balance') + final_grand_total
-                customer.save()
-                customer.refresh_from_db()
-
-                KhataLedger.objects.create(
-                    customer=customer,
-                    entry_type='DEBIT',
-                    amount=final_grand_total,
-                    invoice=invoice,
-                    payment_mode='KHATA',
-                    notes=f"Invoice #{invoice.invoice_number} Udhaari",
-                    created_by=request.user if request.user.is_authenticated else None,
-                )
-            else:
-                invoice.amount_paid = final_grand_total
-                invoice.khata_amount = Decimal('0.00')
-                invoice.status = 'PAID'
-
-            invoice.save()
-
-            return JsonResponse({
-                'success': True,
-                'invoice_id': invoice.id,
-                'invoice_number': invoice.invoice_number,
-                'grand_total': float(invoice.grand_total),
-                'payment_mode': invoice.payment_mode,
-                'status': invoice.status,
-                'customer_khata_balance': float(customer.khata_balance) if customer else 0.0,
-                'message': 'Invoice generated successfully'
-            })
-
     except ValueError as ve:
         return JsonResponse({'error': str(ve)}, status=400)
     except Exception as e:
@@ -737,7 +1179,6 @@ def _razorpay_request(method, path, key_id, key_secret, payload=None):
 
 
 @login_required
-@csrf_exempt
 @require_http_methods(["POST"])
 def api_save_payment_settings(request):
     """Save store UPI ID and Paytm / Razorpay API credentials for automatic QR detection."""
@@ -793,7 +1234,6 @@ def api_save_payment_settings(request):
 
 
 @login_required
-@csrf_exempt
 @require_http_methods(["POST"])
 def api_create_upi_qr_session(request):
     """
@@ -889,7 +1329,9 @@ def api_create_upi_qr_session(request):
         key_id, key_secret = _get_razorpay_credentials(store)
         amount_paise = int((amount * Decimal('100')).quantize(Decimal('1')))
         close_by = int(timezone.now().timestamp()) + 900
-        payload = {
+        cart_payload = data.get('cart_payload')
+        pending_cart_json = json.dumps(cart_payload) if cart_payload else ''
+        qr_payload = {
             'type': 'upi_qr',
             'name': (store.name or 'VyaparSetu Store')[:80],
             'usage': 'single_use',
@@ -904,16 +1346,43 @@ def api_create_upi_qr_session(request):
         }
 
         try:
-            status_code, resp_data = _razorpay_request('POST', '/v1/payments/qr_codes', key_id, key_secret, payload)
+            status_code, resp_data = _razorpay_request('POST', '/v1/payments/qr_codes', key_id, key_secret, qr_payload)
         except Exception as exc:
             return JsonResponse({'error': f'Could not reach Razorpay API: {str(exc)}'}, status=502)
 
-        if status_code not in (200, 201) or not resp_data.get('id'):
-            err_msg = (resp_data.get('error') or {}).get('description') or 'Razorpay rejected QR creation. Check your Key ID & Secret.'
-            return JsonResponse({'error': err_msg}, status=400)
-
-        qr_id = resp_data['id']
+        qr_id = resp_data.get('id') if status_code in (200, 201) else None
         image_url = resp_data.get('image_url') or ''
+        payment_link_url = ''
+
+        # Fallback to Razorpay Payment Link (works on every Razorpay test-mode account)
+        if not qr_id:
+            plink_payload = {
+                'amount': amount_paise,
+                'currency': 'INR',
+                'description': f"Bill payment for {(store.name or 'Store')[:60]}",
+                'expire_by': close_by + 120,
+                'notes': {
+                    'store_id': str(store.id),
+                    'client_invoice_id': client_invoice_id,
+                }
+            }
+            try:
+                p_status, p_data = _razorpay_request('POST', '/v1/payment_links', key_id, key_secret, plink_payload)
+            except Exception as exc:
+                return JsonResponse({'error': f'Could not reach Razorpay API: {str(exc)}'}, status=502)
+
+            if p_status not in (200, 201) or not p_data.get('id'):
+                err_msg = (
+                    (p_data.get('error') or {}).get('description')
+                    or (resp_data.get('error') or {}).get('description')
+                    or 'Razorpay rejected QR/Payment Link creation. Check your Key ID & Secret.'
+                )
+                return JsonResponse({'error': err_msg}, status=400)
+
+            qr_id = p_data['id']
+            payment_link_url = p_data.get('short_url') or ''
+            image_url = _qr_data_to_data_uri(payment_link_url)
+
         UpiPaymentSession.objects.create(
             store=store,
             gateway='RAZORPAY',
@@ -921,7 +1390,9 @@ def api_create_upi_qr_session(request):
             client_invoice_id=client_invoice_id,
             amount=amount,
             status='PENDING',
-            image_url=image_url,
+            image_url=image_url if not image_url.startswith('data:') else '',
+            payment_link_url=payment_link_url,
+            pending_cart_json=pending_cart_json,
         )
 
         return JsonResponse({
@@ -930,6 +1401,7 @@ def api_create_upi_qr_session(request):
             'gateway': 'RAZORPAY',
             'qr_id': qr_id,
             'image_url': image_url,
+            'payment_link_url': payment_link_url,
             'amount': float(amount),
             'client_invoice_id': client_invoice_id,
         })
@@ -963,6 +1435,14 @@ def api_check_upi_qr_status(request):
             'status': 'PAID',
             'payment_id': session.razorpay_payment_id,
             'vpa': session.customer_vpa,
+            'invoice_id': session.invoice_id,
+            'invoice_number': session.invoice.invoice_number if session.invoice else None,
+        })
+    if session.status in ('FAILED', 'EXPIRED'):
+        return JsonResponse({
+            'paid': False,
+            'status': session.status,
+            'failure_reason': session.failure_reason,
         })
 
     if session.gateway == 'PAYTM':
@@ -999,9 +1479,10 @@ def api_check_upi_qr_status(request):
                         'vpa': session.customer_vpa,
                     })
                 elif result_status == 'TXN_FAILURE':
-                    session.status = 'EXPIRED'
-                    session.save(update_fields=['status'])
-                    return JsonResponse({'paid': False, 'status': 'EXPIRED'})
+                    session.status = 'FAILED'
+                    session.failure_reason = (resp_body.get('resultInfo') or {}).get('resultMsg') or 'Payment failed.'
+                    session.save(update_fields=['status', 'failure_reason'])
+                    return JsonResponse({'paid': False, 'status': 'FAILED', 'failure_reason': session.failure_reason})
         except Exception:
             pass
         return JsonResponse({'paid': False, 'status': session.status})
@@ -1011,10 +1492,40 @@ def api_check_upi_qr_status(request):
         return JsonResponse({'paid': False, 'status': session.status})
 
     try:
+        # Handle Razorpay Payment Links (plink_...)
+        if qr_id.startswith('plink_'):
+            p_status, p_obj = _razorpay_request('GET', f'/v1/payment_links/{qr_id}', key_id, key_secret)
+            if p_status == 200:
+                plink_state = str(p_obj.get('status') or '').lower()
+                if plink_state == 'paid':
+                    payments_list = p_obj.get('payments') or []
+                    pay_id = payments_list[0].get('payment_id', '') if payments_list else ''
+                    session.status = 'PAID'
+                    session.razorpay_payment_id = pay_id or session.razorpay_payment_id
+                    session.paid_at = timezone.now()
+                    session.save(update_fields=['status', 'razorpay_payment_id', 'paid_at'])
+                    return JsonResponse({
+                        'paid': True,
+                        'status': 'PAID',
+                        'payment_id': session.razorpay_payment_id,
+                        'vpa': session.customer_vpa,
+                    })
+                if plink_state == 'expired':
+                    session.status = 'EXPIRED'
+                    session.save(update_fields=['status'])
+                    return JsonResponse({'paid': False, 'status': 'EXPIRED'})
+                if plink_state == 'cancelled':
+                    session.status = 'FAILED'
+                    session.failure_reason = 'Payment link was cancelled.'
+                    session.save(update_fields=['status', 'failure_reason'])
+                    return JsonResponse({'paid': False, 'status': 'FAILED', 'failure_reason': session.failure_reason})
+            return JsonResponse({'paid': False, 'status': session.status})
+
         status_code, resp_data = _razorpay_request('GET', f'/v1/payments/qr_codes/{qr_id}/payments', key_id, key_secret)
         if status_code == 200:
             for payment in resp_data.get('items', []):
-                if payment.get('status') in ('captured', 'authorized'):
+                p_status = payment.get('status')
+                if p_status in ('captured', 'authorized'):
                     session.status = 'PAID'
                     session.razorpay_payment_id = payment.get('id', '')
                     session.customer_vpa = payment.get('vpa', '') or ''
@@ -1026,6 +1537,11 @@ def api_check_upi_qr_status(request):
                         'payment_id': session.razorpay_payment_id,
                         'vpa': session.customer_vpa,
                     })
+                if p_status == 'failed':
+                    session.status = 'FAILED'
+                    session.failure_reason = payment.get('error_description') or 'UPI payment failed.'
+                    session.save(update_fields=['status', 'failure_reason'])
+                    return JsonResponse({'paid': False, 'status': 'FAILED', 'failure_reason': session.failure_reason})
 
         qr_code_status, qr_obj = _razorpay_request('GET', f'/v1/payments/qr_codes/{qr_id}', key_id, key_secret)
         if qr_code_status == 200:
@@ -1090,12 +1606,15 @@ def api_paytm_webhook(request):
 @csrf_exempt
 @require_http_methods(["POST"])
 def api_razorpay_webhook(request):
-    """Optional Razorpay webhook endpoint for instant qr_code.credited / payment.captured updates."""
+    """
+    Idempotent Razorpay webhook endpoint.
+    Verifies X-Razorpay-Signature, confirms payment, and avoids duplicate bills.
+    """
     webhook_secret = os.environ.get('RAZORPAY_WEBHOOK_SECRET', '').strip()
     if webhook_secret:
         signature = request.headers.get('X-Razorpay-Signature', '')
         expected_sig = hmac.new(webhook_secret.encode('utf-8'), request.body, hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(signature, expected_sig):
+        if not signature or not hmac.compare_digest(signature, expected_sig):
             return JsonResponse({'error': 'Invalid webhook signature'}, status=400)
 
     try:
@@ -1104,23 +1623,134 @@ def api_razorpay_webhook(request):
         return JsonResponse({'error': 'Invalid JSON'}, status=400)
 
     event_name = event.get('event', '')
+    event_id = str(request.headers.get('X-Razorpay-Event-Id') or event.get('event_id') or '')
     payload = event.get('payload', {})
-    if event_name in ('qr_code.credited', 'payment.captured'):
-        qr_entity = (payload.get('qr_code') or {}).get('entity') or {}
-        payment_entity = (payload.get('payment') or {}).get('entity') or {}
-        qr_id = qr_entity.get('id') or payment_entity.get('qr_code_id')
+    qr_entity = (payload.get('qr_code') or {}).get('entity') or {}
+    plink_entity = (payload.get('payment_link') or {}).get('entity') or {}
+    payment_entity = (payload.get('payment') or {}).get('entity') or {}
+    notes = payment_entity.get('notes') or qr_entity.get('notes') or plink_entity.get('notes') or {}
+
+    qr_id = qr_entity.get('id') or plink_entity.get('id') or payment_entity.get('qr_code_id') or notes.get('qr_id') or ''
+    client_inv_id = str(notes.get('client_invoice_id') or '')
+
+    with transaction.atomic():
+        session = None
         if qr_id:
-            session = UpiPaymentSession.objects.filter(qr_id=qr_id).first()
-            if session and session.status != 'PAID':
-                session.status = 'PAID'
-                session.razorpay_payment_id = payment_entity.get('id', '') or session.razorpay_payment_id
-                session.customer_vpa = payment_entity.get('vpa', '') or session.customer_vpa
-                session.paid_at = timezone.now()
-                session.save(update_fields=['status', 'razorpay_payment_id', 'customer_vpa', 'paid_at'])
+            session = UpiPaymentSession.objects.select_for_update().filter(qr_id=qr_id).first()
+        if not session and client_inv_id:
+            session = UpiPaymentSession.objects.select_for_update().filter(client_invoice_id=client_inv_id).first()
+
+        if not session:
+            return JsonResponse({'status': 'ignored', 'reason': 'No matching UPI session'})
+
+        # Idempotent guard: already processed this event or already paid + invoiced
+        if event_id and session.webhook_event_id == event_id:
+            return JsonResponse({'status': 'ok', 'idempotent': True})
+
+        if event_name in ('qr_code.credited', 'payment_link.paid', 'payment.captured'):
+            if session.status == 'PAID' and session.invoice_id:
+                return JsonResponse({'status': 'ok', 'idempotent': True, 'invoice_id': session.invoice_id})
+
+            session.status = 'PAID'
+            session.razorpay_payment_id = payment_entity.get('id', '') or session.razorpay_payment_id
+            session.customer_vpa = payment_entity.get('vpa', '') or session.customer_vpa
+            session.paid_at = session.paid_at or timezone.now()
+            if event_id:
+                session.webhook_event_id = event_id
+            session.save()
+
+            # Auto-create the invoice idempotently if cart payload was stored on the session
+            if not session.invoice_id and session.pending_cart_json:
+                try:
+                    cart_data = json.loads(session.pending_cart_json)
+                    cart_data['client_invoice_id'] = session.client_invoice_id
+                    cart_data['payment_id'] = session.razorpay_payment_id
+                    cart_data['payment_mode'] = 'UPI'
+                    invoice, _ = _create_invoice_from_payload(session.store, cart_data, user=session.store.owner)
+                    session.invoice = invoice
+                    session.save(update_fields=['invoice'])
+                except Exception:
+                    pass
+
+        elif event_name == 'payment.failed':
+            if session.status != 'PAID':
+                session.status = 'FAILED'
+                session.failure_reason = payment_entity.get('error_description') or 'Payment failed at gateway.'
+                if event_id:
+                    session.webhook_event_id = event_id
+                session.save(update_fields=['status', 'failure_reason', 'webhook_event_id'])
+
+        elif event_name in ('qr_code.expired', 'qr_code.closed', 'payment_link.expired'):
+            if session.status == 'PENDING':
+                session.status = 'EXPIRED'
+                if event_id:
+                    session.webhook_event_id = event_id
+                session.save(update_fields=['status', 'webhook_event_id'])
 
     return JsonResponse({'status': 'ok'})
 
 
+@login_required
+@require_http_methods(["POST"])
+def api_upi_manual_confirm(request):
+    """
+    Owner-only manual fallback when gateway/webhook confirmation is delayed.
+    Verifies the store owner's password and writes a ManualPaymentAuditLog entry.
+    """
+    store = get_user_store(request)
+    try:
+        data = json.loads(request.body or '{}')
+    except json.JSONDecodeError:
+        return JsonResponse({'error': 'Invalid JSON payload'}, status=400)
+
+    owner_password = str(data.get('owner_password', ''))
+    reason = str(data.get('reason', '')).strip()
+    client_invoice_id = str(data.get('client_invoice_id', '')).strip()
+    amount = _parse_decimal(data.get('amount'), '0.00')
+    qr_id = str(data.get('qr_id', '')).strip()
+
+    if not owner_password:
+        return JsonResponse({'error': 'Owner password is required for manual payment fallback.'}, status=400)
+    if len(reason) < 3:
+        return JsonResponse({'error': 'Please enter a short reason for the manual override audit log.'}, status=400)
+
+    # Verify owner permission (store owner or superuser)
+    owner_user = store.owner if store.owner else request.user
+    authorized = False
+    if owner_user and owner_user.check_password(owner_password):
+        authorized = True
+    elif request.user.is_superuser and request.user.check_password(owner_password):
+        authorized = True
+
+    if not authorized:
+        return JsonResponse({'error': 'Owner authorization failed: incorrect password.'}, status=403)
+
+    manual_ref = f"MANUAL-{uuid.uuid4().hex[:8].upper()}"
+    with transaction.atomic():
+        ManualPaymentAuditLog.objects.create(
+            store=store,
+            authorized_by=request.user,
+            client_invoice_id=client_invoice_id,
+            amount=amount,
+            reason=reason,
+            ip_address=_get_client_ip(request),
+        )
+        if qr_id:
+            session = UpiPaymentSession.objects.filter(store=store, qr_id=qr_id).first()
+            if session and session.status != 'PAID':
+                session.status = 'PAID'
+                session.razorpay_payment_id = manual_ref
+                session.paid_at = timezone.now()
+                session.save(update_fields=['status', 'razorpay_payment_id', 'paid_at'])
+
+    return JsonResponse({
+        'success': True,
+        'payment_id': manual_ref,
+        'message': 'Owner override authorized and logged in audit trail.',
+    })
+
+
+@login_required
 def api_generate_upi_qr(request):
     """
     Dynamic UPI QR Code Generator View.
@@ -1184,8 +1814,8 @@ def _parse_int(val, default=0):
         return default
 
 
-def _build_inventory_context(store, query=''):
-    """Build full inventory list context including summary metrics."""
+def _build_inventory_context(store, query='', category_id='', sort_by='newest', page_num=1):
+    """Build inventory list context with unit-converted stock value, filtering, sorting & pagination."""
     categories = Category.objects.filter(store=store)
     all_products = list(
         Product.objects.filter(store=store, is_active=True)
@@ -1201,30 +1831,51 @@ def _build_inventory_context(store, query=''):
         batches = list(prod.batches.all())
         prod_stock = sum(b.current_stock for b in batches)
         total_stock_units += prod_stock
-        if prod_stock <= prod.min_stock_alert:
+        if prod.is_low_stock:
             low_stock_count += 1
-        for b in batches:
-            if b.current_stock > 0:
-                total_stock_cost += Decimal(b.current_stock) * b.cost_price
+        # Convert raw stock units (e.g. ml) into packs before multiplying by cost per pack
+        total_stock_cost += prod.stock_cost_value()
 
+    filtered = all_products
     if query:
         q_lower = query.lower()
-        products_list = [
-            p for p in all_products
+        filtered = [
+            p for p in filtered
             if q_lower in p.name.lower()
             or q_lower in p.sku.lower()
             or (p.category and q_lower in p.category.name.lower())
         ]
-    else:
-        products_list = all_products
+
+    if category_id:
+        filtered = [p for p in filtered if str(p.category_id or '') == str(category_id)]
+
+    if sort_by == 'name_asc':
+        filtered.sort(key=lambda p: p.name.lower())
+    elif sort_by == 'name_desc':
+        filtered.sort(key=lambda p: p.name.lower(), reverse=True)
+    elif sort_by == 'stock_asc':
+        filtered.sort(key=lambda p: p.total_stock)
+    elif sort_by == 'stock_desc':
+        filtered.sort(key=lambda p: p.total_stock, reverse=True)
+    elif sort_by == 'price_asc':
+        filtered.sort(key=lambda p: p.selling_price)
+    elif sort_by == 'price_desc':
+        filtered.sort(key=lambda p: p.selling_price, reverse=True)
+
+    paginator = Paginator(filtered, 20)
+    page_obj = paginator.get_page(page_num)
 
     return {
         'store': store,
         'categories': categories,
-        'products': products_list,
+        'products': page_obj.object_list,
+        'page_obj': page_obj,
         'query': query,
+        'selected_category': str(category_id),
+        'selected_sort': sort_by,
         'unit_choices': Product.UNIT_CHOICES,
         'total_products_count': len(all_products),
+        'filtered_count': len(filtered),
         'total_stock_units': total_stock_units,
         'total_stock_cost': total_stock_cost,
         'low_stock_count': low_stock_count,
@@ -1233,10 +1884,15 @@ def _build_inventory_context(store, query=''):
 
 @login_required
 def inventory_list_view(request):
-    """Inventory Stock Control Page."""
+    """Inventory Stock Control Page with pagination, sorting, category filter & search."""
     store = get_user_store(request)
     query = request.GET.get('q', '').strip()
-    context = _build_inventory_context(store, query=query)
+    category_id = request.GET.get('category', '').strip()
+    sort_by = request.GET.get('sort', 'newest').strip()
+    page_num = request.GET.get('page', 1)
+    context = _build_inventory_context(
+        store, query=query, category_id=category_id, sort_by=sort_by, page_num=page_num
+    )
     return render(request, 'inventory_list.html', context)
 
 
@@ -1252,6 +1908,7 @@ def api_add_product_manual(request):
         category_id = request.POST.get('category_id', '').strip()
         new_category = request.POST.get('new_category', '').strip()
         unit = request.POST.get('unit', 'Pcs').strip() or 'Pcs'
+        pack_size = max(Decimal('0.001'), _parse_decimal(request.POST.get('pack_size'), '1.000'))
         hsn_code = request.POST.get('hsn_code', '').strip() or '3303'
         gst_rate = _parse_decimal(request.POST.get('gst_rate'), '18.00')
         min_stock_alert = max(0, _parse_int(request.POST.get('min_stock_alert'), 5))
@@ -1289,6 +1946,7 @@ def api_add_product_manual(request):
                     'name': name,
                     'category': category,
                     'unit': unit,
+                    'pack_size': pack_size,
                     'hsn_code': hsn_code,
                     'gst_rate': gst_rate,
                     'min_stock_alert': min_stock_alert,
@@ -1301,6 +1959,7 @@ def api_add_product_manual(request):
                 if category:
                     product.category = category
                 product.unit = unit
+                product.pack_size = pack_size
                 product.hsn_code = hsn_code
                 product.gst_rate = gst_rate
                 product.min_stock_alert = min_stock_alert
@@ -1329,7 +1988,7 @@ def api_add_product_manual(request):
                     current_stock=stock_qty
                 )
 
-        messages.success(request, f'Saved "{name}" (Stock: {stock_qty} {unit}, Cost: ₹{cost_price:.2f}, Sell: ₹{selling_price:.2f}).')
+        messages.success(request, f'Saved "{name}" (Stock: {stock_qty}, Pack Size: {pack_size}, Cost: ₹{cost_price:.2f}, Sell: ₹{selling_price:.2f}).')
         return redirect('inventory_list')
     except Exception as e:
         messages.error(request, f'Failed to add product: {str(e)}')
@@ -1349,6 +2008,7 @@ def api_edit_product(request, product_id):
         category_id = request.POST.get('category_id', '').strip()
         new_category = request.POST.get('new_category', '').strip()
         unit = request.POST.get('unit', product.unit).strip() or product.unit
+        pack_size = max(Decimal('0.001'), _parse_decimal(request.POST.get('pack_size'), str(product.effective_pack_size)))
         hsn_code = request.POST.get('hsn_code', product.hsn_code).strip() or product.hsn_code
         gst_rate = _parse_decimal(request.POST.get('gst_rate'), str(product.gst_rate))
         min_stock_alert = max(0, _parse_int(request.POST.get('min_stock_alert'), product.min_stock_alert))
@@ -1381,6 +2041,7 @@ def api_edit_product(request, product_id):
             product.sku = sku
             product.category = category
             product.unit = unit
+            product.pack_size = pack_size
             product.hsn_code = hsn_code
             product.gst_rate = gst_rate
             product.min_stock_alert = min_stock_alert
@@ -1437,7 +2098,6 @@ def _delete_or_archive_product(product):
 
 
 @login_required
-@csrf_exempt
 @require_http_methods(["POST"])
 def api_delete_product(request, product_id):
     """API endpoint to delete a product from shopkeeper's store."""
@@ -1453,7 +2113,6 @@ def api_delete_product(request, product_id):
 
 
 @login_required
-@csrf_exempt
 @require_http_methods(["POST"])
 def api_delete_selected_products(request):
     """API endpoint to delete multiple selected products from shopkeeper's store."""
@@ -1485,7 +2144,6 @@ def api_delete_selected_products(request):
 
 
 @login_required
-@csrf_exempt
 @require_http_methods(["POST"])
 def api_delete_all_products(request):
     """API endpoint to delete all active products from shopkeeper's store."""
@@ -1511,7 +2169,7 @@ def api_delete_all_products(request):
         return JsonResponse({'error': f'Failed to delete all products: {str(e)}'}, status=500)
 
 
-@csrf_exempt
+@login_required
 @require_http_methods(["POST"])
 def api_import_excel_stock(request):
     """
@@ -1679,6 +2337,7 @@ def api_import_excel_stock(request):
                 exp_str, raw_exp_val = find_col_val(row_items, ['expirydate', 'expdate', 'expiry', 'exp'])
                 hsn_str, _ = find_col_val(row_items, ['hsncode', 'hsn', 'sac'])
                 gst_str, _ = find_col_val(row_items, ['gstrate', 'gst', 'taxrate', 'tax'])
+                pack_str, _ = find_col_val(row_items, ['packsize', 'packqty', 'unitsize', 'mlperbottle'])
 
                 if not prod_name_str and len(r) > 0 and r[0]:
                     prod_name_str = str(r[0]).strip()
@@ -1697,6 +2356,7 @@ def api_import_excel_stock(request):
                 cost_price = Decimal(clean_num(cost_price_str, "0.00"))
                 stock_qty = int(float(clean_num(stock_str, "0")))
                 gst_rate = Decimal(clean_num(gst_str, "18.00")) if gst_str else Decimal('18.00')
+                pack_size = max(Decimal('0.001'), Decimal(clean_num(pack_str, "1.000"))) if pack_str else Decimal('1.000')
                 hsn_code = hsn_str or '3303'
 
                 expiry_date = None
@@ -1722,6 +2382,7 @@ def api_import_excel_stock(request):
                         'name': prod_name_str,
                         'category': category,
                         'unit': unit,
+                        'pack_size': pack_size,
                         'hsn_code': hsn_code,
                         'gst_rate': gst_rate,
                     }
@@ -1736,6 +2397,8 @@ def api_import_excel_stock(request):
                         product.category = category
                     if unit_str:
                         product.unit = unit_str
+                    if pack_str:
+                        product.pack_size = pack_size
                     if hsn_str:
                         product.hsn_code = hsn_str
                     if gst_str:
@@ -1839,18 +2502,20 @@ def api_download_sample_csv(request):
 
 @login_required
 def khata_dashboard(request):
-    """Digital Khata (Udhaari) Ledger View per store."""
+    """Digital Khata (Udhaari) Ledger View with part-payment & per-customer history."""
     store = get_user_store(request)
     query = request.GET.get('q', '').strip()
-    
-    customers_qs = Customer.objects.filter(store=store, khata_balance__gt=0)
+    filter_mode = request.GET.get('filter', 'pending').strip().lower()
+
+    base_qs = Customer.objects.filter(store=store)
+    total_pending_udhaar = base_qs.filter(khata_balance__gt=0).aggregate(total=Sum('khata_balance'))['total'] or Decimal('0.00')
+
+    customers_qs = base_qs if filter_mode == 'all' else base_qs.filter(khata_balance__gt=0)
     if query:
         customers_qs = customers_qs.filter(Q(name__icontains=query) | Q(phone__icontains=query))
 
-    total_pending_udhaar = customers_qs.aggregate(total=Sum('khata_balance'))['total'] or Decimal('0.00')
-
     customers_data = []
-    for cust in customers_qs:
+    for cust in customers_qs.prefetch_related('ledger_entries__invoice'):
         clean_phone = ''.join(filter(str.isdigit, cust.phone))
         if len(clean_phone) == 10:
             clean_phone = '91' + clean_phone
@@ -1868,7 +2533,8 @@ def khata_dashboard(request):
             'customer': cust,
             'whatsapp_url': whatsapp_url,
             'upi_uri': upi_payload,
-            'recent_entries': cust.ledger_entries.all()[:5]
+            'recent_entries': cust.ledger_entries.all()[:5],
+            'entry_count': cust.ledger_entries.count(),
         })
 
     context = {
@@ -1876,15 +2542,41 @@ def khata_dashboard(request):
         'customers_data': customers_data,
         'total_pending_udhaar': total_pending_udhaar,
         'query': query,
+        'filter_mode': filter_mode,
     }
     return render(request, 'khata.html', context)
 
 
-@csrf_exempt
+@login_required
+def api_khata_customer_history(request, customer_id):
+    """Return full debit/credit payment history for one customer."""
+    store = get_user_store(request)
+    customer = get_object_or_404(Customer, id=customer_id, store=store)
+    entries = []
+    for entry in customer.ledger_entries.select_related('invoice').all():
+        entries.append({
+            'id': entry.id,
+            'entry_type': entry.entry_type,
+            'amount': float(entry.amount),
+            'payment_mode': entry.payment_mode,
+            'notes': entry.notes or '',
+            'invoice_number': entry.invoice.invoice_number if entry.invoice else None,
+            'invoice_id': entry.invoice_id,
+            'created_at': timezone.localtime(entry.created_at).strftime('%d %b %Y, %I:%M %p'),
+        })
+    return JsonResponse({
+        'success': True,
+        'customer_name': customer.name,
+        'customer_phone': customer.phone,
+        'khata_balance': float(customer.khata_balance),
+        'entries': entries,
+    })
+
+
 @login_required
 @require_http_methods(["POST"])
 def api_settle_khata(request):
-    """API endpoint to record customer Khata payment settlement."""
+    """API endpoint to record partial or full customer Khata payment settlement."""
     store = get_user_store(request)
 
     try:
@@ -1892,29 +2584,37 @@ def api_settle_khata(request):
         customer_id = data.get('customer_id')
         amount = Decimal(str(data.get('amount', 0)))
         payment_mode = data.get('payment_mode', 'CASH')
-        notes = data.get('notes', 'Khata Payment Settlement')
+        notes = str(data.get('notes', '')).strip()
 
         if amount <= 0:
             return JsonResponse({'error': 'Amount must be greater than zero'}, status=400)
 
         with transaction.atomic():
             customer = Customer.objects.select_for_update().get(id=customer_id, store=store)
+            if customer.khata_balance <= 0:
+                return JsonResponse({'error': 'Customer has no pending Khata balance.'}, status=400)
+            if amount > customer.khata_balance:
+                return JsonResponse({'error': f'Amount cannot exceed pending balance (₹{customer.khata_balance:.2f}).'}, status=400)
+
+            is_partial = amount < customer.khata_balance
             customer.khata_balance = max(Decimal('0.00'), customer.khata_balance - amount)
             customer.save()
 
+            default_note = 'Part Payment Received' if is_partial else 'Full Khata Settlement'
             KhataLedger.objects.create(
                 customer=customer,
                 entry_type='CREDIT',
                 amount=amount,
                 payment_mode=payment_mode,
-                notes=notes,
+                notes=notes or default_note,
                 created_by=request.user if request.user.is_authenticated else None,
             )
 
             return JsonResponse({
                 'success': True,
                 'new_balance': float(customer.khata_balance),
-                'message': f"Settlement of ₹{amount} recorded for {customer.name}"
+                'is_partial': is_partial,
+                'message': f"{'Part-payment' if is_partial else 'Full settlement'} of ₹{amount:.2f} recorded for {customer.name}. Remaining: ₹{customer.khata_balance:.2f}"
             })
     except Customer.DoesNotExist:
         return JsonResponse({'error': 'Customer not found'}, status=404)
@@ -1923,16 +2623,99 @@ def api_settle_khata(request):
 
 
 # ==========================================
-# ANALYTICS & CAPITAL-RISK ANALYZER VIEWS
+# BILL HISTORY VIEW
 # ==========================================
 
 @login_required
-def analytics_dashboard(request):
-    """Dead-Stock & Expiry Capital-Risk Analyzer per store."""
+def bill_history_view(request):
+    """Searchable & filterable Bill History page with reprint links."""
     store = get_user_store(request)
+    query = request.GET.get('q', '').strip()
+    payment_mode = request.GET.get('payment_mode', '').strip().upper()
+    status = request.GET.get('status', '').strip().upper()
+    date_from_str = request.GET.get('date_from', '').strip()
+    date_to_str = request.GET.get('date_to', '').strip()
+
+    invoices_qs = Invoice.objects.filter(store=store).select_related('customer').order_by('-created_at')
+    if query:
+        invoices_qs = invoices_qs.filter(
+            Q(invoice_number__icontains=query)
+            | Q(payment_id__icontains=query)
+            | Q(customer__name__icontains=query)
+            | Q(customer__phone__icontains=query)
+        )
+    if payment_mode in ('CASH', 'UPI', 'KHATA', 'CARD', 'MIXED'):
+        invoices_qs = invoices_qs.filter(payment_mode=payment_mode)
+    if status in ('PAID', 'PENDING', 'CANCELLED'):
+        invoices_qs = invoices_qs.filter(status=status)
+
+    if date_from_str:
+        try:
+            d_from = datetime.strptime(date_from_str, '%Y-%m-%d').date()
+            invoices_qs = invoices_qs.filter(created_at__date__gte=d_from)
+        except ValueError:
+            pass
+    if date_to_str:
+        try:
+            d_to = datetime.strptime(date_to_str, '%Y-%m-%d').date()
+            invoices_qs = invoices_qs.filter(created_at__date__lte=d_to)
+        except ValueError:
+            pass
+
+    totals = invoices_qs.aggregate(
+        total_amount=Sum('grand_total'),
+        total_paid=Sum('amount_paid'),
+        total_khata=Sum('khata_amount'),
+    )
+
+    paginator = Paginator(invoices_qs, 20)
+    page_obj = paginator.get_page(request.GET.get('page', 1))
+
+    return render(request, 'bill_history.html', {
+        'store': store,
+        'invoices': page_obj.object_list,
+        'page_obj': page_obj,
+        'query': query,
+        'payment_mode': payment_mode,
+        'status': status,
+        'date_from': date_from_str,
+        'date_to': date_to_str,
+        'total_bills': invoices_qs.count(),
+        'total_amount': totals['total_amount'] or Decimal('0.00'),
+        'total_paid': totals['total_paid'] or Decimal('0.00'),
+        'total_khata': totals['total_khata'] or Decimal('0.00'),
+    })
+
+
+# ==========================================
+# ANALYTICS, SALES REPORT & EXPORT VIEWS
+# ==========================================
+
+def _parse_report_dates(request):
+    """Parse date_from and date_to query parameters (defaulting to last 30 days)."""
+    today = timezone.now().date()
+    default_from = today - timedelta(days=30)
+    date_from_str = request.GET.get('date_from', '').strip()
+    date_to_str = request.GET.get('date_to', '').strip()
+
+    try:
+        date_from = datetime.strptime(date_from_str, '%Y-%m-%d').date() if date_from_str else default_from
+    except ValueError:
+        date_from = default_from
+    try:
+        date_to = datetime.strptime(date_to_str, '%Y-%m-%d').date() if date_to_str else today
+    except ValueError:
+        date_to = today
+
+    if date_from > date_to:
+        date_from, date_to = date_to, date_from
+    return date_from, date_to
+
+
+def _build_sales_analytics_data(store, date_from, date_to):
+    """Compute dead-stock (unit-converted), expiry risk, low stock, and date-filtered sales metrics."""
     today = timezone.now().date()
     days_30_ago = today - timedelta(days=30)
-    days_60_ago = today - timedelta(days=60)
 
     recent_sold_product_ids_30 = InvoiceItem.objects.filter(
         invoice__store=store,
@@ -1950,14 +2733,17 @@ def analytics_dashboard(request):
     for prod in dead_stock_30:
         total_stock = prod.total_stock
         if total_stock > 0:
+            # Convert raw stock (e.g. ml) to packs/bottles before multiplying by cost_price
+            pack_div = prod.effective_pack_size
             val = Decimal('0.00')
             for b in prod.batches.filter(current_stock__gt=0):
-                val += Decimal(b.current_stock) * b.cost_price
-            
+                val += (Decimal(b.current_stock) / pack_div) * b.cost_price
+
             total_blocked_capital += val
             dead_stock_list.append({
                 'product': prod,
                 'stock': total_stock,
+                'packs': prod.total_packs,
                 'capital_blocked': val,
                 'days_inactive': '30+ Days'
             })
@@ -1975,7 +2761,8 @@ def analytics_dashboard(request):
     total_expiry_risk_capital = Decimal('0.00')
     expiring_batches_list = []
     for b in expiring_batches:
-        risk_val = Decimal(b.current_stock) * b.cost_price
+        pack_div = b.product.effective_pack_size
+        risk_val = (Decimal(b.current_stock) / pack_div) * b.cost_price
         total_expiry_risk_capital += risk_val
         expiring_batches_list.append({
             'batch': b,
@@ -1986,10 +2773,22 @@ def analytics_dashboard(request):
     all_products = Product.objects.filter(store=store, is_active=True).prefetch_related('batches')
     low_stock_products = [p for p in all_products if p.is_low_stock]
 
-    thirty_days_invoices = Invoice.objects.filter(store=store, created_at__date__gte=days_30_ago, status='PAID')
-    total_revenue = thirty_days_invoices.aggregate(total=Sum('grand_total'))['total'] or Decimal('0.00')
+    sales_invoices = Invoice.objects.filter(
+        store=store,
+        created_at__date__gte=date_from,
+        created_at__date__lte=date_to,
+        status='PAID'
+    ).select_related('customer').order_by('-created_at')
 
-    cogs_query = InvoiceItem.objects.filter(invoice__store=store, invoice__created_at__date__gte=days_30_ago, invoice__status='PAID')
+    total_revenue = sales_invoices.aggregate(total=Sum('grand_total'))['total'] or Decimal('0.00')
+    total_tax_collected = sales_invoices.aggregate(total=Sum('tax_amount'))['total'] or Decimal('0.00')
+
+    cogs_query = InvoiceItem.objects.filter(
+        invoice__store=store,
+        invoice__created_at__date__gte=date_from,
+        invoice__created_at__date__lte=date_to,
+        invoice__status='PAID'
+    )
     total_cogs = Decimal('0.00')
     for item in cogs_query:
         total_cogs += Decimal(item.quantity) * item.cost_price
@@ -1997,19 +2796,126 @@ def analytics_dashboard(request):
     gross_profit = total_revenue - total_cogs
     profit_margin_pct = (gross_profit / total_revenue * 100) if total_revenue > 0 else 0.0
 
-    context = {
+    return {
         'store': store,
+        'date_from': date_from,
+        'date_to': date_to,
         'dead_stock_list': dead_stock_list[:15],
         'total_blocked_capital': total_blocked_capital,
         'expiring_batches_list': expiring_batches_list,
         'total_expiry_risk_capital': total_expiry_risk_capital,
         'low_stock_products': low_stock_products,
+        'sales_invoices': sales_invoices,
+        'sales_count': sales_invoices.count(),
         'total_revenue_30d': total_revenue,
+        'total_tax_collected': total_tax_collected,
         'total_cogs_30d': total_cogs,
         'gross_profit_30d': gross_profit,
         'profit_margin_pct': profit_margin_pct,
     }
+
+
+@login_required
+def analytics_dashboard(request):
+    """Dead-Stock, Expiry Risk & Date-Filtered Sales Report Dashboard."""
+    store = get_user_store(request)
+    date_from, date_to = _parse_report_dates(request)
+    context = _build_sales_analytics_data(store, date_from, date_to)
     return render(request, 'analytics.html', context)
+
+
+@login_required
+def analytics_export_excel(request):
+    """Export date-filtered sales & profit report as an Excel (.xlsx) workbook."""
+    store = get_user_store(request)
+    date_from, date_to = _parse_report_dates(request)
+    data = _build_sales_analytics_data(store, date_from, date_to)
+
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Sales Report"
+
+    ws.append([f"{store.name} - Sales & Profit Report ({date_from} to {date_to})"])
+    ws.append(["Total Revenue (INR)", float(data['total_revenue_30d']), "Total COGS (INR)", float(data['total_cogs_30d'])])
+    ws.append(["Gross Profit (INR)", float(data['gross_profit_30d']), "GST Tax Collected (INR)", float(data['total_tax_collected'])])
+    ws.append([])
+    ws.append(["Invoice #", "Date & Time", "Customer", "Mode", "Payment ID", "Subtotal", "GST Tax", "Grand Total"])
+
+    for inv in data['sales_invoices']:
+        ws.append([
+            inv.invoice_number,
+            timezone.localtime(inv.created_at).strftime('%Y-%m-%d %H:%M'),
+            inv.customer.name if inv.customer else 'Walk-in',
+            inv.get_payment_mode_display(),
+            inv.payment_id or '-',
+            float(inv.subtotal),
+            float(inv.tax_amount),
+            float(inv.grand_total),
+        ])
+
+    buffer = io.BytesIO()
+    wb.save(buffer)
+    buffer.seek(0)
+    response = HttpResponse(buffer.getvalue(), content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    response['Content-Disposition'] = f'attachment; filename="sales_report_{date_from}_{date_to}.xlsx"'
+    return response
+
+
+@login_required
+def analytics_export_pdf(request):
+    """Export date-filtered sales & profit report as a formatted PDF file."""
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+    store = get_user_store(request)
+    date_from, date_to = _parse_report_dates(request)
+    data = _build_sales_analytics_data(store, date_from, date_to)
+
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(buffer, pagesize=A4)
+    styles = getSampleStyleSheet()
+    elements = [
+        Paragraph(f"<b>{store.name} - Sales Report</b>", styles['Title']),
+        Paragraph(f"Period: {date_from} to {date_to} | Invoices: {data['sales_count']}", styles['Normal']),
+        Spacer(1, 12),
+        Paragraph(
+            f"Gross Revenue: Rs. {data['total_revenue_30d']:.2f} | "
+            f"COGS: Rs. {data['total_cogs_30d']:.2f} | "
+            f"Gross Profit: Rs. {data['gross_profit_30d']:.2f} ({data['profit_margin_pct']:.1f}%)",
+            styles['Heading4']
+        ),
+        Spacer(1, 12),
+    ]
+
+    table_rows = [["Invoice #", "Date", "Customer", "Mode", "Tax (Rs.)", "Total (Rs.)"]]
+    for inv in data['sales_invoices'][:200]:
+        table_rows.append([
+            inv.invoice_number,
+            timezone.localtime(inv.created_at).strftime('%d-%m-%Y %H:%M'),
+            (inv.customer.name if inv.customer else 'Walk-in')[:22],
+            inv.payment_mode,
+            f"{inv.tax_amount:.2f}",
+            f"{inv.grand_total:.2f}",
+        ])
+
+    tbl = Table(table_rows, repeatRows=1)
+    tbl.setStyle(TableStyle([
+        ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#0f172a')),
+        ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
+        ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+        ('GRID', (0, 0), (-1, -1), 0.5, colors.grey),
+        ('FONTSIZE', (0, 0), (-1, -1), 8),
+        ('ALIGN', (4, 1), (5, -1), 'RIGHT'),
+    ]))
+    elements.append(tbl)
+    doc.build(elements)
+
+    buffer.seek(0)
+    response = HttpResponse(buffer.getvalue(), content_type='application/pdf')
+    response['Content-Disposition'] = f'attachment; filename="sales_report_{date_from}_{date_to}.pdf"'
+    return response
 
 
 @login_required

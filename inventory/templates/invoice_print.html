@@ -41,7 +41,12 @@
     <div class="invoice-card">
         <div class="row mb-4">
             <div class="col-6">
-                <h3 class="fw-bold text-success">{{ store.name }}</h3>
+                <h3 class="fw-bold text-success mb-1">
+                    {{ store.name }}
+                    {% if store.kyc_status == 'VERIFIED' %}
+                        <span class="badge bg-success fs-6 ms-1 align-middle">Verified Merchant</span>
+                    {% endif %}
+                </h3>
                 <p class="mb-0">{{ store.address }}</p>
                 <p class="mb-0">Phone: {{ store.phone }}</p>
                 {% if store.gstin %}<p class="mb-0">GSTIN: {{ store.gstin }}</p>{% endif %}
@@ -51,6 +56,8 @@
                 <p class="mb-0">Invoice No: <strong>#{{ invoice.invoice_number }}</strong></p>
                 <p class="mb-0">Date: {{ invoice.created_at|date:"d M Y h:i A" }}</p>
                 <p class="mb-0">Payment Mode: <span class="badge bg-secondary">{{ invoice.get_payment_mode_display }}</span></p>
+                {% if invoice.payment_id %}<p class="mb-0 small text-muted">Payment ID: <code>{{ invoice.payment_id }}</code></p>{% endif %}
+                {% if invoice.payment_timestamp %}<p class="mb-0 small text-muted">Paid At: {{ invoice.payment_timestamp|date:"d M Y h:i A" }}</p>{% endif %}
             </div>
         </div>
 

@@ -1,20 +1,42 @@
 {% extends 'base.html' %}
 
-{% block title %}Capital-Risk & Profit Analytics | ISBMS Business Management System{% endblock %}
+{% block title %}Analytics | VyaparSetu{% endblock %}
 
 {% block content %}
 <div class="row g-3">
-    <!-- Header Title -->
-    <div class="col-12">
-        <h3 class="fw-bold mb-1"><i class="bi bi-graph-up-arrow text-success me-2"></i><span data-i18n="analytics_title">Inventory Risk & Profit Margin Analytics</span></h3>
-        <p class="text-muted" data-i18n="analytics_subtitle">Proactively identify blocked inventory capital, expiring batches for FIFO clearing, and view store profit margins.</p>
+    <!-- Header Title + Date Filter + Export Buttons -->
+    <div class="col-12 d-flex justify-content-between align-items-end flex-wrap gap-3">
+        <div>
+            <h3 class="fw-bold mb-1"><i class="bi bi-graph-up-arrow text-success me-2"></i><span data-i18n="analytics_title">Inventory Risk &amp; Sales Analytics</span></h3>
+            <p class="text-muted mb-0" data-i18n="analytics_subtitle">Proactively identify blocked inventory capital, expiring batches, and export GST sales reports.</p>
+        </div>
+        <form method="GET" action="{% url 'analytics_dashboard' %}" class="d-flex align-items-end gap-2 flex-wrap">
+            <div>
+                <label class="form-label small fw-bold mb-1" data-i18n="filter_from">From</label>
+                <input type="date" name="date_from" class="form-control form-control-sm" value="{{ date_from }}">
+            </div>
+            <div>
+                <label class="form-label small fw-bold mb-1" data-i18n="filter_to">To</label>
+                <input type="date" name="date_to" class="form-control form-control-sm" value="{{ date_to }}">
+            </div>
+            <button type="submit" class="btn btn-primary btn-sm fw-bold">
+                <i class="bi bi-funnel-fill me-1"></i><span data-i18n="btn_apply_filter">Apply</span>
+            </button>
+            <a href="{% url 'analytics_export_excel' %}?date_from={{ date_from }}&date_to={{ date_to }}" class="btn btn-success btn-sm fw-bold">
+                <i class="bi bi-file-earmark-excel me-1"></i><span data-i18n="btn_export_excel">Excel</span>
+            </a>
+            <a href="{% url 'analytics_export_pdf' %}?date_from={{ date_from }}&date_to={{ date_to }}" class="btn btn-danger btn-sm fw-bold">
+                <i class="bi bi-file-earmark-pdf me-1"></i><span data-i18n="btn_export_pdf">PDF</span>
+            </a>
+        </form>
     </div>
 
     <!-- Overview Metric Cards -->
     <div class="col-md-3">
         <div class="card card-custom p-3 bg-white border-start border-4 border-success">
-            <span class="text-muted small uppercase fw-bold" data-i18n="analytics_gross_rev">30-Day Gross Revenue</span>
+            <span class="text-muted small uppercase fw-bold" data-i18n="analytics_gross_rev">Period Gross Revenue</span>
             <h3 class="fw-bold text-success mb-0">₹{{ total_revenue_30d|floatformat:2 }}</h3>
+            <small class="text-muted">{{ sales_count|default:0 }} bills | GST: ₹{{ total_tax_collected|floatformat:2 }}</small>
         </div>
     </div>
     <div class="col-md-3">
@@ -67,7 +89,12 @@
                                     {{ item.product.name }}
                                     <small class="text-muted d-block">SKU: {{ item.product.sku }}</small>
                                 </td>
-                                <td>{{ item.stock }} {{ item.product.unit }}</td>
+                                <td>
+                                    {{ item.stock }} {{ item.product.unit }}
+                                    {% if item.product.effective_pack_size > 1 %}
+                                    <br><small class="text-muted">({{ item.packs|floatformat:2 }} packs &times; ₹{{ item.product.cost_price|floatformat:2 }})</small>
+                                    {% endif %}
+                                </td>
                                 <td class="fw-bold text-danger">₹{{ item.capital_blocked|floatformat:2 }}</td>
                                 <td><span class="badge bg-secondary">30+ Days No Sales</span></td>
                             </tr>
@@ -114,7 +141,7 @@
                                     {{ item.batch.product.name }}
                                     <small class="text-muted d-block">Batch: {{ item.batch.batch_number }}</small>
                                 </td>
-                                <td>{{ item.batch.current_stock }} Pcs</td>
+                                <td>{{ item.batch.current_stock }} {{ item.batch.product.unit }}</td>
                                 <td class="text-danger fw-bold">
                                     {{ item.batch.expiry_date|date:"d M Y" }}
                                     <small class="d-block text-muted">({{ item.days_left }} days left)</small>
@@ -169,6 +196,48 @@
                                 </td>
                             </tr>
                         {% endif %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </div>
+
+    <!-- Period Sales Report Table -->
+    <div class="col-12">
+        <div class="card card-custom p-3">
+            <div class="d-flex justify-content-between align-items-center mb-3">
+                <h5 class="fw-bold text-dark mb-0"><i class="bi bi-receipt me-2"></i><span data-i18n="analytics_sales_report">Sales Report</span> ({{ date_from }} to {{ date_to }})</h5>
+                <span class="badge bg-primary">{{ sales_count|default:0 }} Invoices</span>
+            </div>
+            <div class="table-responsive" style="max-height: 360px; overflow-y: auto;">
+                <table class="table table-sm table-hover align-middle">
+                    <thead class="table-light sticky-top">
+                        <tr>
+                            <th>Invoice #</th>
+                            <th>Date</th>
+                            <th>Customer</th>
+                            <th>Mode</th>
+                            <th>Status</th>
+                            <th class="text-end">GST (₹)</th>
+                            <th class="text-end">Total (₹)</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for inv in sales_invoices %}
+                        <tr>
+                            <td class="fw-bold"><a href="{% url 'invoice_print' inv.id %}" target="_blank">{{ inv.invoice_number }}</a></td>
+                            <td class="small">{{ inv.created_at|date:"d M Y, H:i" }}</td>
+                            <td>{{ inv.customer.name|default:"Walk-in" }}</td>
+                            <td><span class="badge bg-secondary">{{ inv.payment_mode }}</span></td>
+                            <td><span class="badge bg-light text-dark border">{{ inv.status }}</span></td>
+                            <td class="text-end">₹{{ inv.tax_amount|floatformat:2 }}</td>
+                            <td class="text-end fw-bold">₹{{ inv.grand_total|floatformat:2 }}</td>
+                        </tr>
+                        {% empty %}
+                        <tr>
+                            <td colspan="7" class="text-center py-4 text-muted" data-i18n="analytics_no_sales">No sales recorded in the selected date range.</td>
+                        </tr>
+                        {% endfor %}
                     </tbody>
                 </table>
             </div>

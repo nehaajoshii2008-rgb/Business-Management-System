@@ -10,14 +10,26 @@ import dj_database_url
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 BASE_DIR = Path(__file__).resolve().parent.parent
 
+# Load local .env file if present (keeps secrets out of code)
+_env_file = BASE_DIR / '.env'
+if _env_file.exists():
+    for _raw_line in _env_file.read_text(encoding='utf-8').splitlines():
+        _line = _raw_line.strip()
+        if not _line or _line.startswith('#') or '=' not in _line:
+            continue
+        _k, _v = _line.split('=', 1)
+        os.environ.setdefault(_k.strip(), _v.strip().strip('"').strip("'"))
+
 # Quick-start development settings - unsuitable for production
 # SECURITY WARNING: keep the secret key used in production secret!
-SECRET_KEY = os.environ.get('SECRET_KEY', 'django-insecure-vyapaarsetu-retail-pos-super-secret-key-2026')
+SECRET_KEY = os.environ.get('SECRET_KEY') or 'django-insecure-vyapaarsetu-local-dev-only-change-in-prod'
 
 # SECURITY WARNING: don't run with debug turned on in production!
 DEBUG = os.environ.get('DEBUG', 'True').lower() == 'true'
 
-ALLOWED_HOSTS = ['*']
+# Allow configuring ALLOWED_HOSTS in production via comma-separated env var
+_raw_hosts = os.environ.get('ALLOWED_HOSTS', '').strip()
+ALLOWED_HOSTS = [h.strip() for h in _raw_hosts.split(',') if h.strip()] if _raw_hosts else ['*']
 
 # Application definition
 INSTALLED_APPS = [
@@ -62,13 +74,15 @@ TEMPLATES = [
 WSGI_APPLICATION = 'isbms.wsgi.application'
 
 # Database
-# https://docs.djangoproject.com/en/stable/ref/settings/#databases
+# Uses PostgreSQL when DATABASE_URL is configured (recommended on Render), or SQLite locally.
 db_path = "/tmp/db.sqlite3" if (os.environ.get('VERCEL') or os.environ.get('NOW_REGION')) else str(BASE_DIR / 'db.sqlite3')
+_db_url = os.environ.get('DATABASE_URL', '').strip()
 DATABASES = {
     'default': dj_database_url.config(
         default=f"sqlite:///{db_path}",
         conn_max_age=600,
         conn_health_checks=True,
+        ssl_require=_db_url.startswith(('postgres://', 'postgresql://')) and os.environ.get('DB_SSL_REQUIRE', 'True').lower() == 'true',
     )
 }
 

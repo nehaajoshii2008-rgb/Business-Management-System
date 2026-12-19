@@ -13,8 +13,15 @@ urlpatterns = [
     path('accounts/logout/', views.logout_view, name='logout'),
     path('accounts/delete-account/', views.delete_account_view, name='delete_account'),
 
+    # Merchant KYC Verification & Rate-Limited OTP/DigiLocker APIs
+    path('kyc/verify/', views.kyc_verify_view, name='kyc_verify'),
+    path('api/kyc/send-otp/', views.api_kyc_send_otp, name='api_kyc_send_otp'),
+    path('api/kyc/verify-otp/', views.api_kyc_verify_otp, name='api_kyc_verify_otp'),
+    path('api/kyc/digilocker/', views.api_kyc_digilocker, name='api_kyc_digilocker'),
+
     # Super Admin Dashboard & KYC Approval
     path('admin-dashboard/', views.admin_dashboard, name='admin_dashboard'),
+    path('admin-dashboard/kyc-review/', views.admin_kyc_review, name='admin_kyc_review'),
     path('api/admin/verify-kyc/<int:store_id>/', views.api_admin_verify_kyc, name='api_admin_verify_kyc'),
     path('api/admin/delete-user/<int:user_id>/', views.api_admin_delete_user, name='api_admin_delete_user'),
     path('api/admin/delete-all-users/', views.api_admin_delete_all_users, name='api_admin_delete_all_users'),
@@ -39,6 +46,7 @@ urlpatterns = [
     path('api/pos/upi-qr/', views.api_generate_upi_qr, name='api_generate_upi_qr'),
     path('api/pos/upi-qr/create/', views.api_create_upi_qr_session, name='api_create_upi_qr_session'),
     path('api/pos/upi-qr/status/', views.api_check_upi_qr_status, name='api_check_upi_qr_status'),
+    path('api/pos/upi-manual-confirm/', views.api_upi_manual_confirm, name='api_upi_manual_confirm'),
     path('api/pos/razorpay-webhook/', views.api_razorpay_webhook, name='api_razorpay_webhook'),
     path('api/pos/paytm-webhook/', views.api_paytm_webhook, name='api_paytm_webhook'),
     path('api/store/payment-settings/', views.api_save_payment_settings, name='api_save_payment_settings'),
@@ -46,9 +54,13 @@ urlpatterns = [
     # Digital Khata (Udhaari Ledger)
     path('khata/', views.khata_dashboard, name='khata_dashboard'),
     path('api/khata/settle/', views.api_settle_khata, name='api_settle_khata'),
+    path('api/khata/customer/<int:customer_id>/history/', views.api_khata_customer_history, name='api_khata_customer_history'),
 
-    # Analytics & Capital-Risk Analyzer
+    # Bill History & Analytics / Sales Report Exports
+    path('bills/', views.bill_history_view, name='bill_history'),
     path('analytics/', views.analytics_dashboard, name='analytics_dashboard'),
+    path('analytics/export-excel/', views.analytics_export_excel, name='analytics_export_excel'),
+    path('analytics/export-pdf/', views.analytics_export_pdf, name='analytics_export_pdf'),
 
     # Invoice Print View
     path('invoice/<int:invoice_id>/print/', views.invoice_print_view, name='invoice_print'),

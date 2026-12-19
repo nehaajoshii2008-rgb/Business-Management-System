@@ -1,6 +1,6 @@
 {% extends 'base.html' %}
 
-{% block title %}Digital Khata Ledger | ISBMS Business Management System{% endblock %}
+{% block title %}Digital Khata | VyaparSetu{% endblock %}
 
 {% block content %}
 <div class="row g-3">
@@ -10,11 +10,17 @@
             <div class="d-flex justify-content-between align-items-center flex-wrap gap-2">
                 <div>
                     <h3 class="fw-bold mb-1"><i class="bi bi-journal-bookmark-fill text-warning me-2"></i><span data-i18n="khata_title">Digital Khata (Udhaari) Ledger</span></h3>
-                    <p class="text-muted mb-0" data-i18n="khata_subtitle">Track customer pending balances and collect payments faster via 1-Click WhatsApp payment reminders.</p>
+                    <p class="text-muted mb-0" data-i18n="khata_subtitle">Track customer pending balances, accept partial or full settlements, and view per-customer history.</p>
                 </div>
-                <div class="text-end">
-                    <span class="text-muted d-block small uppercase fw-bold" data-i18n="khata_total_outstanding">Total Store Udhaar Outstanding</span>
-                    <h2 class="fw-bold text-danger mb-0">₹{{ total_pending_udhaar|floatformat:2 }}</h2>
+                <div class="d-flex align-items-center gap-3 flex-wrap">
+                    <div class="btn-group" role="group">
+                        <a href="?filter=pending{% if query %}&q={{ query|urlencode }}{% endif %}" class="btn btn-sm {% if filter_mode != 'all' %}btn-warning fw-bold{% else %}btn-outline-secondary{% endif %}" data-i18n="khata_filter_pending">Pending Only</a>
+                        <a href="?filter=all{% if query %}&q={{ query|urlencode }}{% endif %}" class="btn btn-sm {% if filter_mode == 'all' %}btn-warning fw-bold{% else %}btn-outline-secondary{% endif %}" data-i18n="khata_filter_all">All Customers</a>
+                    </div>
+                    <div class="text-end">
+                        <span class="text-muted d-block small uppercase fw-bold" data-i18n="khata_total_outstanding">Total Store Udhaar Outstanding</span>
+                        <h2 class="fw-bold text-danger mb-0">₹{{ total_pending_udhaar|floatformat:2 }}</h2>
+                    </div>
                 </div>
             </div>
         </div>
@@ -24,6 +30,7 @@
     <div class="col-12">
         <div class="card card-custom p-3">
             <form method="GET" action="{% url 'khata_dashboard' %}" class="row g-2 mb-3">
+                <input type="hidden" name="filter" value="{{ filter_mode }}">
                 <div class="col-md-10">
                     <input type="text" name="q" class="form-control form-control-lg" placeholder="Search customer by Name or Phone Number..." data-i18n-placeholder="khata_search_placeholder" value="{{ query }}">
                 </div>
@@ -52,19 +59,32 @@
                                 <td class="fw-bold text-dark fs-5">{{ item.customer.name }}</td>
                                 <td><i class="bi bi-telephone me-1 text-muted"></i>{{ item.customer.phone }}</td>
                                 <td>
+                                    {% if item.customer.khata_balance > 0 %}
                                     <span class="badge bg-danger fs-6 px-3 py-2">
                                         ₹{{ item.customer.khata_balance|floatformat:2 }}
                                     </span>
+                                    {% else %}
+                                    <span class="badge bg-success fs-6 px-3 py-2">₹0.00 (Settled)</span>
+                                    {% endif %}
                                 </td>
                                 <td>
-                                    <a href="{{ item.whatsapp_url }}" target="_blank" class="btn btn-success fw-bold">
-                                        <i class="bi bi-whatsapp me-1"></i>Send WhatsApp UPI Payment Link
+                                    {% if item.customer.khata_balance > 0 %}
+                                    <a href="{{ item.whatsapp_url }}" target="_blank" class="btn btn-success fw-bold btn-sm">
+                                        <i class="bi bi-whatsapp me-1"></i><span data-i18n="btn_whatsapp_remind">Send WhatsApp UPI Link</span>
                                     </a>
+                                    {% else %}
+                                    <span class="text-muted small">-</span>
+                                    {% endif %}
                                 </td>
-                                <td class="text-end">
-                                    <button class="btn btn-outline-primary fw-bold" onclick="openSettleModal({{ item.customer.id }}, '{{ item.customer.name }}', {{ item.customer.khata_balance }})">
-                                        <i class="bi bi-cash-coin me-1"></i>Receive Payment
+                                <td class="text-end text-nowrap">
+                                    <button type="button" class="btn btn-outline-dark btn-sm fw-bold me-1" onclick="openCustomerHistory({{ item.customer.id }})">
+                                        <i class="bi bi-clock-history me-1"></i><span data-i18n="btn_history">History</span>
                                     </button>
+                                    {% if item.customer.khata_balance > 0 %}
+                                    <button class="btn btn-outline-primary btn-sm fw-bold" onclick="openSettleModal({{ item.customer.id }}, '{{ item.customer.name|escapejs }}', {{ item.customer.khata_balance }})">
+                                        <i class="bi bi-cash-coin me-1"></i><span data-i18n="btn_settle_payment">Part / Full Pay</span>
+                                    </button>
+                                    {% endif %}
                                 </td>
                             </tr>
                             {% endfor %}
@@ -72,7 +92,7 @@
                             <tr>
                                 <td colspan="5" class="text-center py-5 text-muted">
                                     <i class="bi bi-check-circle-fill fs-1 text-success d-block mb-2"></i>
-                                    No pending customer Udhaar found! All customer accounts are settled.
+                                    <span data-i18n="khata_empty">No customer accounts found for this filter.</span>
                                 </td>
                             </tr>
                         {% endif %}
@@ -83,30 +103,37 @@
     </div>
 </div>
 
-<!-- Khata Payment Settlement Modal -->
+<!-- Khata Payment Settlement Modal (Part / Full Payment) -->
 <div class="modal fade" id="settleModal" tabindex="-1" aria-hidden="true">
     <div class="modal-dialog modal-dialog-centered">
         <div class="modal-content p-4">
-            <h4 class="fw-bold text-success mb-3"><i class="bi bi-cash-coin me-2"></i>Receive Khata Settlement</h4>
-            
+            <h4 class="fw-bold text-success mb-3"><i class="bi bi-cash-coin me-2"></i><span data-i18n="khata_settle_title">Receive Khata Part / Full Payment</span></h4>
+
             <input type="hidden" id="settle-cust-id">
             <div class="mb-3">
-                <label class="form-label text-muted">Customer Name</label>
+                <label class="form-label text-muted" data-i18n="khata_col_cust_name">Customer Name</label>
                 <input type="text" id="settle-cust-name" class="form-control fw-bold" readonly>
             </div>
-            
+
             <div class="mb-3">
-                <label class="form-label text-muted">Current Outstanding Balance</label>
+                <label class="form-label text-muted" data-i18n="khata_current_due">Current Outstanding Balance</label>
                 <input type="text" id="settle-cust-balance" class="form-control text-danger fw-bold fs-5" readonly>
             </div>
 
             <div class="mb-3">
-                <label class="form-label fw-bold">Payment Amount Received (₹)</label>
-                <input type="number" id="settle-amount" class="form-control form-control-lg fw-bold" placeholder="Enter amount received" step="0.01">
+                <div class="d-flex justify-content-between align-items-center mb-1">
+                    <label class="form-label fw-bold mb-0" data-i18n="khata_amount_label">Payment Amount Received (₹)</label>
+                    <div class="btn-group btn-group-sm">
+                        <button type="button" class="btn btn-outline-secondary" onclick="setQuickPartAmount(0.25)">25%</button>
+                        <button type="button" class="btn btn-outline-secondary" onclick="setQuickPartAmount(0.50)">50%</button>
+                        <button type="button" class="btn btn-outline-success" onclick="setQuickPartAmount(1)">Full</button>
+                    </div>
+                </div>
+                <input type="number" id="settle-amount" class="form-control form-control-lg fw-bold" placeholder="Enter amount received" step="0.01" min="0.01">
             </div>
 
             <div class="mb-3">
-                <label class="form-label fw-bold">Payment Mode</label>
+                <label class="form-label fw-bold" data-i18n="bills_mode_label">Payment Mode</label>
                 <select id="settle-mode" class="form-select">
                     <option value="CASH">Cash Payment</option>
                     <option value="UPI">UPI / GPay / PhonePe</option>
@@ -115,15 +142,50 @@
             </div>
 
             <div class="mb-3">
-                <label class="form-label text-muted">Notes / Transaction Reference</label>
+                <label class="form-label text-muted" data-i18n="khata_notes_label">Notes / Transaction Reference</label>
                 <input type="text" id="settle-notes" class="form-control" placeholder="e.g. UTR Number or Cash handed over">
             </div>
 
             <div class="d-flex gap-2">
-                <button type="button" class="btn btn-secondary w-50" data-bs-dismiss="modal">Cancel</button>
-                <button type="button" class="btn btn-success w-50 fw-bold" onclick="submitSettlement()">
+                <button type="button" class="btn btn-secondary w-50" data-bs-dismiss="modal" data-i18n="btn_cancel">Cancel</button>
+                <button type="button" class="btn btn-success w-50 fw-bold" id="btn-submit-settle" onclick="submitSettlement()" data-i18n="khata_confirm_pay">
                     Record Settlement
                 </button>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- Customer Payment History Modal -->
+<div class="modal fade" id="customerHistoryModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered modal-lg">
+        <div class="modal-content p-4">
+            <div class="d-flex justify-content-between align-items-center mb-3">
+                <div>
+                    <h4 class="fw-bold mb-0"><i class="bi bi-clock-history text-primary me-2"></i><span id="hist-cust-name">Customer History</span></h4>
+                    <small class="text-muted">Phone: <span id="hist-cust-phone"></span> | Current Due: <strong class="text-danger" id="hist-cust-balance">₹0.00</strong></small>
+                </div>
+                <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+            </div>
+
+            <div id="hist-loading" class="text-center py-4 d-none">
+                <div class="spinner-border text-primary" role="status"></div>
+                <div class="small text-muted mt-2">Loading payment history...</div>
+            </div>
+            <div id="hist-error" class="alert alert-danger d-none"></div>
+            <div class="table-responsive" style="max-height: 360px;">
+                <table class="table table-sm table-hover align-middle">
+                    <thead class="table-light">
+                        <tr>
+                            <th>Date</th>
+                            <th>Type</th>
+                            <th>Mode</th>
+                            <th>Notes / Bill</th>
+                            <th class="text-end">Amount (₹)</th>
+                        </tr>
+                    </thead>
+                    <tbody id="hist-table-body"></tbody>
+                </table>
             </div>
         </div>
     </div>
@@ -132,14 +194,22 @@
 
 {% block extra_js %}
 <script>
+    let currentPendingBalance = 0;
+
     function openSettleModal(custId, custName, balance) {
+        currentPendingBalance = parseFloat(balance) || 0;
         document.getElementById('settle-cust-id').value = custId;
         document.getElementById('settle-cust-name').value = custName;
-        document.getElementById('settle-cust-balance').value = `₹${balance.toFixed(2)}`;
-        document.getElementById('settle-amount').value = balance.toFixed(2);
-        
+        document.getElementById('settle-cust-balance').value = `₹${currentPendingBalance.toFixed(2)}`;
+        document.getElementById('settle-amount').value = currentPendingBalance.toFixed(2);
+        document.getElementById('settle-notes').value = '';
+
         const modal = new bootstrap.Modal(document.getElementById('settleModal'));
         modal.show();
+    }
+
+    function setQuickPartAmount(ratio) {
+        document.getElementById('settle-amount').value = (currentPendingBalance * ratio).toFixed(2);
     }
 
     async function submitSettlement() {
@@ -152,6 +222,13 @@
             showToast('Please enter a valid positive payment amount', 'warning');
             return;
         }
+        if (amount > currentPendingBalance + 0.01) {
+            showToast(`Amount cannot exceed pending Udhaar (₹${currentPendingBalance.toFixed(2)})`, 'warning');
+            return;
+        }
+
+        const btn = document.getElementById('btn-submit-settle');
+        btn.disabled = true;
 
         try {
             const res = await fetch('/api/khata/settle/', {
@@ -169,15 +246,70 @@
             });
 
             const data = await res.json();
-            if (res.ok) {
+            if (res.ok && data.success) {
                 showToast(data.message, 'success');
-                setTimeout(() => location.reload(), 1000);
+                setTimeout(() => location.reload(), 900);
             } else {
                 showToast(data.error || 'Failed to record settlement', 'danger');
             }
         } catch (err) {
             console.error('Settlement error:', err);
             showToast('Network error while processing settlement', 'danger');
+        } finally {
+            btn.disabled = false;
+        }
+    }
+
+    async function openCustomerHistory(customerId) {
+        const modal = new bootstrap.Modal(document.getElementById('customerHistoryModal'));
+        const loadingEl = document.getElementById('hist-loading');
+        const errorEl = document.getElementById('hist-error');
+        const tbody = document.getElementById('hist-table-body');
+        loadingEl.classList.remove('d-none');
+        errorEl.classList.add('d-none');
+        tbody.innerHTML = '';
+        modal.show();
+
+        try {
+            const res = await fetch(`/api/khata/customer/${customerId}/history/`);
+            const data = await res.json();
+            loadingEl.classList.add('d-none');
+            if (!res.ok || !data.success) {
+                errorEl.innerText = data.error || 'Could not load customer history.';
+                errorEl.classList.remove('d-none');
+                return;
+            }
+            document.getElementById('hist-cust-name').innerText = data.customer_name;
+            document.getElementById('hist-cust-phone').innerText = data.customer_phone;
+            document.getElementById('hist-cust-balance').innerText = `₹${data.khata_balance.toFixed(2)}`;
+
+            if (!data.entries || data.entries.length === 0) {
+                tbody.innerHTML = '<tr><td colspan="5" class="text-center text-muted py-4">No ledger transactions yet.</td></tr>';
+                return;
+            }
+
+            tbody.innerHTML = data.entries.map(e => {
+                const isCredit = e.entry_type === 'CREDIT' || e.entry_type === 'CREDIT_PAID';
+                const badge = isCredit
+                    ? '<span class="badge bg-success">PAID</span>'
+                    : '<span class="badge bg-danger">UDHAAR</span>';
+                const billLink = e.invoice_id
+                    ? ` <a href="/invoice/${e.invoice_id}/" target="_blank" class="small">(${e.invoice_number})</a>`
+                    : '';
+                return `
+                    <tr>
+                        <td class="small">${e.created_at}</td>
+                        <td>${badge}</td>
+                        <td><span class="badge bg-light text-dark border">${e.payment_mode}</span></td>
+                        <td class="small">${e.notes || '-'}${billLink}</td>
+                        <td class="text-end fw-bold ${isCredit ? 'text-success' : 'text-danger'}">${isCredit ? '-' : '+'}₹${e.amount.toFixed(2)}</td>
+                    </tr>
+                `;
+            }).join('');
+        } catch (err) {
+            loadingEl.classList.add('d-none');
+            errorEl.innerText = 'Network error loading customer history.';
+            errorEl.classList.remove('d-none');
         }
     }
 </script>

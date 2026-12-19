@@ -1,4 +1,4 @@
-const CACHE_NAME = 'isbms-pwa-v1';
+const CACHE_NAME = 'vyaparsetu-pwa-v1';
 const ASSETS_TO_CACHE = [
   '/',
   '/static/images/bms_icon.svg',
@@ -15,7 +15,7 @@ const ASSETS_TO_CACHE = [
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) => {
-      console.log('[ISBMS ServiceWorker] Pre-caching static app shell');
+      console.log('[VyaparSetu ServiceWorker] Pre-caching static app shell');
       return cache.addAll(ASSETS_TO_CACHE).catch(err => console.warn('Cache add warning:', err));
     })
   );
@@ -28,7 +28,7 @@ self.addEventListener('activate', (event) => {
       return Promise.all(
         keyList.map((key) => {
           if (key !== CACHE_NAME) {
-            console.log('[ISBMS ServiceWorker] Removing old cache:', key);
+            console.log('[VyaparSetu ServiceWorker] Removing old cache:', key);
             return caches.delete(key);
           }
         })

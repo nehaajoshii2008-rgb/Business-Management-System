@@ -9,7 +9,7 @@ class Command(BaseCommand):
     help = 'Seeds initial sample data for Kirana, General Store, and Pharmacy testing.'
 
     def handle(self, *args, **options):
-        self.stdout.write(self.style.SUCCESS('Seeding ISBMS Retail Sample Data...'))
+        self.stdout.write(self.style.SUCCESS('Seeding VyapaarSetu Retail Sample Data...'))
 
         # 1. Create or update Store Profile
         store, _ = StoreProfile.objects.get_or_create(id=1)

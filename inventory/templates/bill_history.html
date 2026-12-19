@@ -1,0 +1,162 @@
+{% extends 'base.html' %}
+
+{% block content %}
+<div class="row g-3">
+    <!-- Top Header -->
+    <div class="col-12 d-flex justify-content-between align-items-center flex-wrap gap-2">
+        <div>
+            <h3 class="fw-bold mb-0"><i class="bi bi-receipt-cutoff text-warning me-2"></i><span data-i18n="bills_title">Bill &amp; Invoice History</span></h3>
+            <p class="text-muted small mb-0" data-i18n="bills_subtitle">Search past bills, check automated UPI payment IDs, and reprint receipts.</p>
+        </div>
+        <div class="d-flex gap-2">
+            <a href="{% url 'pos' %}" class="btn btn-success fw-bold">
+                <i class="bi bi-calculator me-1"></i><span data-i18n="nav_pos">POS Terminal</span>
+            </a>
+        </div>
+    </div>
+
+    <!-- Summary Cards -->
+    <div class="col-md-6">
+        <div class="card card-custom p-3 border-start border-4 border-primary">
+            <span class="text-muted small fw-bold text-uppercase" data-i18n="bills_total_count">Matching Bills</span>
+            <h2 class="fw-bold text-primary mb-0 mt-1">{{ filtered_count|default:0 }}</h2>
+        </div>
+    </div>
+    <div class="col-md-6">
+        <div class="card card-custom p-3 border-start border-4 border-success">
+            <span class="text-muted small fw-bold text-uppercase" data-i18n="bills_total_revenue">Total Billed Amount</span>
+            <h2 class="fw-bold text-success mb-0 mt-1">₹{{ filtered_total|floatformat:2 }}</h2>
+        </div>
+    </div>
+
+    <!-- Filter Form -->
+    <div class="col-12">
+        <div class="card card-custom p-3">
+            <form method="GET" action="{% url 'bill_history' %}" class="row g-2 mb-3 align-items-end">
+                <div class="col-md-3">
+                    <label class="form-label small fw-bold" data-i18n="bills_search_label">Search Bill / Customer / Payment ID</label>
+                    <input type="text" name="q" class="form-control" value="{{ query }}" placeholder="INV-..., Customer, pay_..." data-i18n-placeholder="bills_search_placeholder">
+                </div>
+                <div class="col-md-2">
+                    <label class="form-label small fw-bold" data-i18n="bills_mode_label">Payment Mode</label>
+                    <select name="payment_mode" class="form-select">
+                        <option value="" data-i18n="filter_all">All</option>
+                        <option value="CASH" {% if payment_mode == 'CASH' %}selected{% endif %}>Cash</option>
+                        <option value="UPI" {% if payment_mode == 'UPI' %}selected{% endif %}>UPI</option>
+                        <option value="CARD" {% if payment_mode == 'CARD' %}selected{% endif %}>Card</option>
+                        <option value="KHATA" {% if payment_mode == 'KHATA' %}selected{% endif %}>Khata</option>
+                    </select>
+                </div>
+                <div class="col-md-2">
+                    <label class="form-label small fw-bold" data-i18n="bills_status_label">Payment Status</label>
+                    <select name="status" class="form-select">
+                        <option value="" data-i18n="filter_all">All</option>
+                        <option value="PAID" {% if status == 'PAID' %}selected{% endif %}>Paid</option>
+                        <option value="KHATA_PENDING" {% if status == 'KHATA_PENDING' %}selected{% endif %}>Khata Pending</option>
+                        <option value="PARTIAL" {% if status == 'PARTIAL' %}selected{% endif %}>Partial</option>
+                    </select>
+                </div>
+                <div class="col-md-2">
+                    <label class="form-label small fw-bold" data-i18n="filter_from">From</label>
+                    <input type="date" name="date_from" class="form-control" value="{{ date_from }}">
+                </div>
+                <div class="col-md-2">
+                    <label class="form-label small fw-bold" data-i18n="filter_to">To</label>
+                    <input type="date" name="date_to" class="form-control" value="{{ date_to }}">
+                </div>
+                <div class="col-md-1 d-grid">
+                    <button type="submit" class="btn btn-primary fw-bold"><i class="bi bi-funnel-fill"></i></button>
+                </div>
+            </form>
+
+            <!-- Bills Table -->
+            <div class="table-responsive">
+                <table class="table table-hover align-middle">
+                    <thead class="table-light">
+                        <tr>
+                            <th data-i18n="bills_col_no">Invoice #</th>
+                            <th data-i18n="bills_col_date">Date &amp; Time</th>
+                            <th data-i18n="bills_col_customer">Customer</th>
+                            <th data-i18n="bills_col_mode">Mode</th>
+                            <th data-i18n="bills_col_status">Status</th>
+                            <th data-i18n="bills_col_payid">Payment ID</th>
+                            <th class="text-end" data-i18n="bills_col_total">Grand Total (₹)</th>
+                            <th class="text-end" data-i18n="inv_col_action">Action</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for inv in page_obj %}
+                        <tr>
+                            <td class="fw-bold text-primary">{{ inv.invoice_number }}</td>
+                            <td class="small">{{ inv.created_at|date:"d M Y, H:i" }}</td>
+                            <td>
+                                {% if inv.customer %}
+                                    <span class="fw-semibold">{{ inv.customer.name }}</span>
+                                    <br><small class="text-muted">{{ inv.customer.phone }}</small>
+                                {% else %}
+                                    <span class="text-muted" data-i18n="walk_in_customer">Walk-in Customer</span>
+                                {% endif %}
+                            </td>
+                            <td><span class="badge bg-secondary">{{ inv.payment_mode }}</span></td>
+                            <td>
+                                {% if inv.status == 'PAID' %}
+                                    <span class="badge bg-success">PAID</span>
+                                {% elif inv.status == 'PENDING' %}
+                                    <span class="badge bg-danger">KHATA PENDING</span>
+                                {% else %}
+                                    <span class="badge bg-warning text-dark">{{ inv.status }}</span>
+                                {% endif %}
+                            </td>
+                            <td>
+                                {% if inv.payment_id %}
+                                    <code class="small">{{ inv.payment_id }}</code>
+                                    {% if inv.payment_timestamp %}
+                                    <br><small class="text-muted">{{ inv.payment_timestamp|date:"d M, H:i" }}</small>
+                                    {% endif %}
+                                {% else %}
+                                    <span class="text-muted small">-</span>
+                                {% endif %}
+                            </td>
+                            <td class="text-end fw-bold fs-6">₹{{ inv.grand_total|floatformat:2 }}</td>
+                            <td class="text-end">
+                                <a href="{% url 'invoice_print' inv.id %}" target="_blank" class="btn btn-sm btn-outline-primary fw-bold">
+                                    <i class="bi bi-printer me-1"></i><span data-i18n="btn_reprint">Reprint</span>
+                                </a>
+                            </td>
+                        </tr>
+                        {% empty %}
+                        <tr>
+                            <td colspan="8" class="text-center py-5 text-muted">
+                                <i class="bi bi-receipt fs-1 d-block mb-2 text-secondary"></i>
+                                <span data-i18n="bills_empty">No bills found matching your filters.</span>
+                            </td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+
+            <!-- Pagination -->
+            {% if page_obj.has_other_pages %}
+            <nav class="mt-3" aria-label="Bill pagination">
+                <ul class="pagination justify-content-center mb-0">
+                    {% if page_obj.has_previous %}
+                    <li class="page-item">
+                        <a class="page-link" href="?q={{ query|urlencode }}&payment_mode={{ payment_mode }}&status={{ status }}&date_from={{ date_from }}&date_to={{ date_to }}&page={{ page_obj.previous_page_number }}">&laquo; Prev</a>
+                    </li>
+                    {% endif %}
+                    <li class="page-item disabled">
+                        <span class="page-link">Page {{ page_obj.number }} of {{ page_obj.paginator.num_pages }}</span>
+                    </li>
+                    {% if page_obj.has_next %}
+                    <li class="page-item">
+                        <a class="page-link" href="?q={{ query|urlencode }}&payment_mode={{ payment_mode }}&status={{ status }}&date_from={{ date_from }}&date_to={{ date_to }}&page={{ page_obj.next_page_number }}">Next &raquo;</a>
+                    </li>
+                    {% endif %}
+                </ul>
+            </nav>
+            {% endif %}
+        </div>
+    </div>
+</div>
+{% endblock %}

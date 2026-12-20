@@ -39,6 +39,8 @@ urlpatterns = [
     path('api/inventory/import-excel/', views.api_import_excel_stock, name='api_import_excel_stock'),
     path('api/inventory/sample-excel/', views.api_download_sample_excel, name='api_download_sample_excel'),
     path('api/inventory/sample-csv/', views.api_download_sample_csv, name='api_download_sample_csv'),
+    path('api/inventory/barcode-svg/<int:product_id>/', views.api_product_barcode_svg, name='api_product_barcode_svg'),
+    path('inventory/barcodes/print/', views.barcode_labels_print_view, name='barcode_labels_print'),
 
     # API Endpoints for POS
     path('api/products/search/', views.api_product_search, name='api_product_search'),
@@ -58,9 +60,26 @@ urlpatterns = [
 
     # Bill History & Analytics / Sales Report Exports
     path('bills/', views.bill_history_view, name='bill_history'),
+    path('api/bills/<int:invoice_id>/cancel/', views.api_cancel_invoice, name='api_cancel_invoice'),
     path('analytics/', views.analytics_dashboard, name='analytics_dashboard'),
     path('analytics/export-excel/', views.analytics_export_excel, name='analytics_export_excel'),
     path('analytics/export-pdf/', views.analytics_export_pdf, name='analytics_export_pdf'),
+
+    # Expense Tracking
+    path('expenses/', views.expenses_view, name='expenses'),
+    path('api/expenses/save/', views.api_expense_save, name='api_expense_save'),
+    path('api/expenses/<int:expense_id>/delete/', views.api_expense_delete, name='api_expense_delete'),
+    path('expenses/export-excel/', views.expenses_export_excel, name='expenses_export_excel'),
+    path('expenses/export-pdf/', views.expenses_export_pdf, name='expenses_export_pdf'),
+
+    # Activity Log (Owner Only)
+    path('activity-log/', views.activity_log_view, name='activity_log'),
+
+    # Daily Closing Report & History
+    path('closing/', views.daily_closing_view, name='daily_closing'),
+    path('api/closing/close/', views.api_close_day, name='api_close_day'),
+    path('closing/history/', views.closing_history_view, name='closing_history'),
+    path('closing/export-pdf/', views.closing_export_pdf, name='closing_export_pdf'),
 
     # Invoice Print View
     path('invoice/<int:invoice_id>/print/', views.invoice_print_view, name='invoice_print'),

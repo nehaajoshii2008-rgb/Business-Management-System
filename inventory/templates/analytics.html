@@ -32,32 +32,46 @@
     </div>
 
     <!-- Overview Metric Cards -->
-    <div class="col-md-3">
-        <div class="card card-custom p-3 bg-white border-start border-4 border-success">
-            <span class="text-muted small uppercase fw-bold" data-i18n="analytics_gross_rev">Period Gross Revenue</span>
-            <h3 class="fw-bold text-success mb-0">₹{{ total_revenue_30d|floatformat:2 }}</h3>
+    <div class="col-md-4 col-lg-2">
+        <div class="card card-custom p-3 bg-white border-start border-4 border-success h-100">
+            <span class="text-muted small uppercase fw-bold" data-i18n="analytics_gross_rev">Period Revenue</span>
+            <h4 class="fw-bold text-success mb-0">₹{{ total_revenue_30d|floatformat:2 }}</h4>
             <small class="text-muted">{{ sales_count|default:0 }} bills | GST: ₹{{ total_tax_collected|floatformat:2 }}</small>
         </div>
     </div>
-    <div class="col-md-3">
-        <div class="card card-custom p-3 bg-white border-start border-4 border-primary">
-            <span class="text-muted small uppercase fw-bold" data-i18n="analytics_gross_profit">30-Day Gross Profit</span>
-            <h3 class="fw-bold text-primary mb-0">₹{{ gross_profit_30d|floatformat:2 }}</h3>
+    <div class="col-md-4 col-lg-2">
+        <div class="card card-custom p-3 bg-white border-start border-4 border-primary h-100">
+            <span class="text-muted small uppercase fw-bold" data-i18n="analytics_gross_profit">Gross Profit</span>
+            <h4 class="fw-bold text-primary mb-0">₹{{ gross_profit_30d|floatformat:2 }}</h4>
             <small class="text-muted"><span data-i18n="analytics_profit_margin">Margin</span>: <strong>{{ profit_margin_pct|floatformat:1 }}%</strong></small>
         </div>
     </div>
-    <div class="col-md-3">
-        <div class="card card-custom p-3 bg-white border-start border-4 border-danger">
-            <span class="text-muted small uppercase fw-bold" data-i18n="analytics_dead_stock">Dead Stock Capital Blocked</span>
-            <h3 class="fw-bold text-danger mb-0">₹{{ total_blocked_capital|floatformat:2 }}</h3>
-            <small class="text-muted" data-i18n="analytics_dead_stock_sub">Zero sales in last 30+ days</small>
+    <div class="col-md-4 col-lg-2">
+        <div class="card card-custom p-3 bg-white border-start border-4 border-secondary h-100">
+            <span class="text-muted small uppercase fw-bold" data-i18n="analytics_expenses">Period Expenses</span>
+            <h4 class="fw-bold text-secondary mb-0">₹{{ total_expenses|floatformat:2 }}</h4>
+            <small class="text-muted"><a href="{% url 'expenses' %}" class="text-decoration-none">View Ledger &rarr;</a></small>
         </div>
     </div>
-    <div class="col-md-3">
-        <div class="card card-custom p-3 bg-white border-start border-4 border-warning">
+    <div class="col-md-4 col-lg-2">
+        <div class="card card-custom p-3 bg-white border-start border-4 border-info h-100">
+            <span class="text-muted small uppercase fw-bold" data-i18n="analytics_net_profit">Net Profit</span>
+            <h4 class="fw-bold {% if net_profit < 0 %}text-danger{% else %}text-info{% endif %} mb-0">₹{{ net_profit|floatformat:2 }}</h4>
+            <small class="text-muted">Gross - Expenses ({{ net_margin_pct|floatformat:1 }}%)</small>
+        </div>
+    </div>
+    <div class="col-md-4 col-lg-2">
+        <div class="card card-custom p-3 bg-white border-start border-4 border-danger h-100">
+            <span class="text-muted small uppercase fw-bold" data-i18n="analytics_dead_stock">Dead Stock Capital</span>
+            <h4 class="fw-bold text-danger mb-0">₹{{ total_blocked_capital|floatformat:2 }}</h4>
+            <small class="text-muted" data-i18n="analytics_dead_stock_sub">30+ days inactive</small>
+        </div>
+    </div>
+    <div class="col-md-4 col-lg-2">
+        <div class="card card-custom p-3 bg-white border-start border-4 border-warning h-100">
             <span class="text-muted small uppercase fw-bold" data-i18n="analytics_expiry_risk">Expiry Risk Capital</span>
-            <h3 class="fw-bold text-warning mb-0">₹{{ total_expiry_risk_capital|floatformat:2 }}</h3>
-            <small class="text-muted" data-i18n="analytics_expiry_risk_sub">Batches expiring in ≤30 days</small>
+            <h4 class="fw-bold text-warning mb-0">₹{{ total_expiry_risk_capital|floatformat:2 }}</h4>
+            <small class="text-muted" data-i18n="analytics_expiry_risk_sub">Expiring in ≤30 days</small>
         </div>
     </div>
 

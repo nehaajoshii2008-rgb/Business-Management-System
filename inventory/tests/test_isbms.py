@@ -9,10 +9,12 @@ import hmac
 import hashlib
 import json
 from decimal import Decimal
+from datetime import timedelta
 import pytest
 from django.contrib.auth.models import User
 from django.test import Client
 from django.urls import reverse
+from django.utils import timezone
 
 from inventory.models import (
     StoreProfile,
@@ -24,7 +26,11 @@ from inventory.models import (
     UpiPaymentSession,
     ManualPaymentAuditLog,
     KycVerificationAttempt,
+    Expense,
+    ActivityLog,
+    DailyClosingReport,
 )
+from inventory.services.audit import record_activity
 from inventory.services.kyc import (
     validate_pan_card,
     validate_aadhaar_verhoeff,
@@ -417,3 +423,203 @@ class TestWebhookIdempotencyAndSecurityIsolation:
         del_attempt = client_b.post(reverse("api_delete_product", args=[self.prod_a.id]))
         assert del_attempt.status_code == 404
         assert Product.objects.filter(id=self.prod_a.id, is_active=True).exists()
+
+
+@pytest.mark.django_db
+class TestExpensesActivityLogAndDailyClosing:
+    def setup_method(self):
+        self.owner = User.objects.create_user(username="p5_owner", password="OwnerP5!123")
+        self.store = StoreProfile.objects.create(owner=self.owner, name="Part 5 Mart", phone="9876543210")
+        self.other_user = User.objects.create_user(username="p5_other", password="OtherP5!123")
+        self.other_store = StoreProfile.objects.create(owner=self.other_user, name="Other Mart")
+
+        self.product = Product.objects.create(store=self.store, name="Soap Bar", sku="SOAP1", min_stock_alert=10)
+        self.batch = Batch.objects.create(
+            product=self.product,
+            batch_number="SB1",
+            selling_price=Decimal("50.00"),
+            mrp=Decimal("55.00"),
+            cost_price=Decimal("30.00"),
+            current_stock=20,
+        )
+        self.client = Client()
+        assert self.client.login(username="p5_owner", password="OwnerP5!123")
+
+    def test_expense_crud_recurring_exports_isolation_and_net_profit(self):
+        today = timezone.localdate()
+
+        # 1. Sale: 4 qty @ 50 (revenue=200, cost=120 -> Gross Profit = 80)
+        sale_resp = self.client.post(
+            reverse("api_create_invoice"),
+            data=json.dumps({
+                "client_invoice_id": "p5-sale-1",
+                "payment_mode": "CASH",
+                "is_gst": False,
+                "items": [{"product_id": self.product.id, "batch_id": self.batch.id, "quantity": 4, "unit_price": "50.00"}],
+            }),
+            content_type="application/json",
+        )
+        assert sale_resp.status_code == 200
+
+        # 2. Add CASH expense (Rs. 25) & UPI expense (Rs. 15) => Total Expenses = 40
+        r1 = self.client.post(
+            reverse("api_expense_save"),
+            data=json.dumps({"date": str(today), "category": "ELECTRICITY", "amount": "25.00", "payment_mode": "CASH", "note": "Light bill"}),
+            content_type="application/json",
+        )
+        r2 = self.client.post(
+            reverse("api_expense_save"),
+            data=json.dumps({"date": str(today), "category": "TRANSPORT", "amount": "15.00", "payment_mode": "UPI", "note": "Tempo"}),
+            content_type="application/json",
+        )
+        assert r1.status_code == 200 and r2.status_code == 200
+
+        # 3. Recurring template created in previous month on day=1 auto-materializes for this month
+        prev_month_day1 = (today.replace(day=1) - timedelta(days=5)).replace(day=1)
+        Expense.objects.create(
+            store=self.store,
+            date=prev_month_day1,
+            category="RENT",
+            amount=Decimal("10.00"),
+            payment_mode="CASH",
+            note="Monthly Rent",
+            is_recurring=True,
+            recurring_day=1,
+            created_by=self.owner,
+        )
+
+        # Open analytics for today..today? Recurring materializer creates on day=1 of current month; check full month range
+        month_start = today.replace(day=1)
+        analytics_resp = self.client.get(reverse("analytics_dashboard") + f"?date_from={month_start}&date_to={today}")
+        assert analytics_resp.status_code == 200
+        # Total expenses in current month = 25 + 15 + 10 (auto-recurring) = 50.00
+        assert analytics_resp.context["gross_profit_30d"] == Decimal("80.00")
+        assert analytics_resp.context["total_expenses"] == Decimal("50.00")
+        assert analytics_resp.context["net_profit"] == Decimal("30.00")
+
+        # Exports return 200
+        assert self.client.get(reverse("expenses_export_excel")).status_code == 200
+        assert self.client.get(reverse("expenses_export_pdf")).status_code == 200
+
+        # Isolation: other_store cannot delete self.store expense
+        exp_id = r1.json()["expense_id"]
+        other_client = Client()
+        assert other_client.login(username="p5_other", password="OtherP5!123")
+        assert other_client.post(reverse("api_expense_delete", args=[exp_id])).status_code == 404
+
+    def test_activity_log_created_with_old_new_values_and_no_sensitive_data(self):
+        # Failed login creates LOGIN_FAILED log
+        anon = Client()
+        anon.post(reverse("login"), {"username": "p5_owner", "password": "WrongPassword123"})
+        assert ActivityLog.objects.filter(store=self.store, action="LOGIN_FAILED").exists()
+
+        # Product edit logs old vs new price & stock
+        self.client.post(reverse("api_edit_product", args=[self.product.id]), {
+            "name": "Soap Bar Deluxe",
+            "sku": "SOAP1",
+            "unit": "Pcs",
+            "pack_size": "1",
+            "selling_price": "60.00",
+            "cost_price": "35.00",
+            "stock_quantity": "25",
+            "batch_number": "SB1",
+        })
+        edit_log = ActivityLog.objects.filter(store=self.store, action="PRODUCT_EDIT").first()
+        assert edit_log is not None
+        assert "50.00" in edit_log.old_value
+        assert "60.00" in edit_log.new_value
+
+        # Activity Log page renders and scrubs sensitive keys when called via record_activity
+        record_activity(
+            self.store, self.owner, "TEST_AUDIT", "StoreProfile", self.store.id,
+            new_value={"password": "SuperSecretPassword", "pan_number": "ABCPK1234F", "safe_note": "ok"},
+        )
+        sanitized_log = ActivityLog.objects.filter(store=self.store, action="TEST_AUDIT").first()
+        assert "SuperSecretPassword" not in sanitized_log.new_value
+        assert "ABCPK1234F" not in sanitized_log.new_value
+        assert "[REDACTED]" in sanitized_log.new_value
+
+        page_resp = self.client.get(reverse("activity_log"))
+        assert page_resp.status_code == 200
+
+    def test_daily_closing_report_reconciliation_day_lock_and_pdf(self):
+        today = timezone.localdate()
+
+        # 1. Create Cash sale (100), UPI sale (50), and Cash expense (20) => Expected cash = 100 - 20 = 80
+        r_cash = self.client.post(
+            reverse("api_create_invoice"),
+            data=json.dumps({
+                "client_invoice_id": "close-cash-1",
+                "payment_mode": "CASH",
+                "is_gst": False,
+                "items": [{"product_id": self.product.id, "batch_id": self.batch.id, "quantity": 2, "unit_price": "50.00"}],
+            }),
+            content_type="application/json",
+        )
+        r_upi = self.client.post(
+            reverse("api_create_invoice"),
+            data=json.dumps({
+                "client_invoice_id": "close-upi-1",
+                "payment_mode": "UPI",
+                "is_gst": False,
+                "items": [{"product_id": self.product.id, "batch_id": self.batch.id, "quantity": 1, "unit_price": "50.00"}],
+            }),
+            content_type="application/json",
+        )
+        assert r_cash.status_code == 200 and r_upi.status_code == 200
+        cash_bill_id = r_cash.json()["invoice_id"]
+
+        self.client.post(
+            reverse("api_expense_save"),
+            data=json.dumps({"date": str(today), "category": "OTHER", "amount": "20.00", "payment_mode": "CASH", "note": "Tea"}),
+            content_type="application/json",
+        )
+
+        # 2. Close Day with actual cash = 75.00 => difference = -5.00 (short)
+        close_resp = self.client.post(
+            reverse("api_close_day"),
+            data=json.dumps({"closing_date": str(today), "actual_cash_counted": "75.00", "notes": "Register closed"}),
+            content_type="application/json",
+        )
+        assert close_resp.status_code == 200
+        assert close_resp.json()["cash_difference"] == -5.0
+
+        report = DailyClosingReport.objects.get(store=self.store, closing_date=today)
+        assert report.total_sales == Decimal("150.00")
+        assert report.bills_count == 2
+        assert report.expected_cash_in_hand == Decimal("80.00")
+        assert report.cash_difference == Decimal("-5.00")
+        assert report.is_locked is True
+
+        # 3. Cancelling a bill on the locked day is blocked without owner password (403), succeeds with owner password & logs override
+        blocked = self.client.post(
+            reverse("api_cancel_invoice", args=[cash_bill_id]),
+            data=json.dumps({"reason": "Customer return"}),
+            content_type="application/json",
+        )
+        assert blocked.status_code == 403
+
+        allowed = self.client.post(
+            reverse("api_cancel_invoice", args=[cash_bill_id]),
+            data=json.dumps({"reason": "Customer return", "owner_password": "OwnerP5!123"}),
+            content_type="application/json",
+        )
+        assert allowed.status_code == 200
+        assert Invoice.objects.get(id=cash_bill_id).status == "CANCELLED"
+        assert ActivityLog.objects.filter(store=self.store, action="LOCKED_DAY_BILL_OVERRIDE").exists()
+
+        # 4. Closing page, history page & PDF export return 200
+        assert self.client.get(reverse("daily_closing") + f"?date={today}").status_code == 200
+        assert self.client.get(reverse("closing_history")).status_code == 200
+        pdf_resp = self.client.get(reverse("closing_export_pdf") + f"?date={today}")
+        assert pdf_resp.status_code == 200
+        assert pdf_resp["Content-Type"] == "application/pdf"
+
+        # 5. Printable Barcode SVG & labels sheet work for own store only
+        svg_resp = self.client.get(reverse("api_product_barcode_svg", args=[self.product.id]))
+        assert svg_resp.status_code == 200
+        assert b"<svg" in svg_resp.content
+        labels_resp = self.client.get(reverse("barcode_labels_print") + f"?ids={self.product.id}")
+        assert labels_resp.status_code == 200
+        assert b"SOAP1" in labels_resp.content
+

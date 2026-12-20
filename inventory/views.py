@@ -32,8 +32,9 @@ import openpyxl
 from .models import (
     StoreProfile, Category, Product, Batch, Customer,
     Invoice, InvoiceItem, KhataLedger, UpiPaymentSession, KycVerificationAttempt,
-    ManualPaymentAuditLog
+    ManualPaymentAuditLog, Expense, ActivityLog, DailyClosingReport
 )
+from .services.audit import record_activity
 from .services.kyc import (
     validate_aadhaar_verhoeff,
     validate_pan_card,
@@ -89,6 +90,32 @@ def _check_kyc_rate_limit(request, store=None, limit=5, window_minutes=10):
 def is_admin(user):
     """Helper to check if logged-in user is Super Admin."""
     return user.is_authenticated and (user.is_superuser or user.is_staff or user.username.lower() == 'admin')
+
+
+def _is_store_owner(request, store):
+    """Allow access only to the shop owner or Super Admin."""
+    if not request.user.is_authenticated:
+        return False
+    if is_admin(request.user):
+        return True
+    return bool(store and store.owner_id == request.user.id)
+
+
+def _verify_owner_password(request, store, raw_password):
+    """Verify shop owner password (used for manual UPI override and locked-day overrides)."""
+    if not raw_password:
+        return False
+    owner_user = store.owner if (store and store.owner) else request.user
+    if owner_user and owner_user.check_password(raw_password):
+        return True
+    if request.user.is_superuser and request.user.check_password(raw_password):
+        return True
+    return False
+
+
+def _is_day_locked(store, target_date):
+    """Return True if a DailyClosingReport has locked the given date for this shop."""
+    return DailyClosingReport.objects.filter(store=store, closing_date=target_date, is_locked=True).exists()
 
 
 def get_user_store(request):
@@ -519,8 +546,15 @@ def kyc_verify_view(request):
                 reference_id=store.kyc_reference_id,
                 failure_reason=store.kyc_failure_reason,
             )
+            record_activity(
+                store, request.user, 'KYC_STATUS_CHANGE', 'StoreProfile', store.id,
+                old_value={'kyc_status': 'PENDING'},
+                new_value={'kyc_status': 'FAILED', 'reason': store.kyc_failure_reason},
+                request=request,
+            )
             messages.error(request, f"KYC Failed: {store.kyc_failure_reason}")
         else:
+            prev_status = store.kyc_status
             store.kyc_status = 'PENDING' if store.kyc_status != 'VERIFIED' else 'VERIFIED'
             store.kyc_failure_reason = ''
             store.kyc_reference_id = pan_res.get('reference_id') or ''
@@ -534,6 +568,12 @@ def kyc_verify_view(request):
                 aadhaar_last4=store.aadhaar_last4,
                 provider=store.kyc_provider,
                 reference_id=store.kyc_reference_id,
+            )
+            record_activity(
+                store, request.user, 'KYC_STATUS_CHANGE', 'StoreProfile', store.id,
+                old_value={'kyc_status': prev_status},
+                new_value={'kyc_status': store.kyc_status, 'provider': store.kyc_provider},
+                request=request,
             )
             messages.success(request, 'PAN details verified! Now verify Aadhaar OTP or DigiLocker below to earn the Verified Merchant badge.')
         return redirect('kyc_verify')
@@ -561,10 +601,18 @@ def login_view(request):
         if user is not None:
             login(request, user)
             if user.is_superuser or user.is_staff or user.username.lower() == 'admin':
+                record_activity(None, user, 'LOGIN_SUCCESS', 'User', user.id, new_value={'role': 'admin'}, request=request)
                 return redirect('admin_dashboard')
-            get_user_store(request)
+            st = get_user_store(request)
+            record_activity(st, user, 'LOGIN_SUCCESS', 'User', user.id, new_value={'store': st.name}, request=request)
             return redirect('pos')
         else:
+            matched_store = StoreProfile.objects.filter(owner__username=username).first()
+            record_activity(
+                matched_store, None, 'LOGIN_FAILED', 'User', '',
+                new_value={'attempted_username': username},
+                request=request, username_snapshot=username,
+            )
             return render(request, 'login.html', {'error': 'Invalid Shopkeeper Username or Password.'})
 
     return render(request, 'login.html')
@@ -599,15 +647,24 @@ def admin_login_view(request):
         user = authenticate(request, username=lookup_username, password=password)
         if user is not None and (user.is_superuser or user.is_staff):
             login(request, user)
+            record_activity(None, user, 'LOGIN_SUCCESS', 'User', user.id, new_value={'role': 'admin'}, request=request)
             return redirect('admin_dashboard')
         else:
+            record_activity(
+                None, None, 'LOGIN_FAILED', 'User', '',
+                new_value={'attempted_admin_username': username},
+                request=request, username_snapshot=username,
+            )
             return render(request, 'admin_login.html', {'error': 'Access Denied: Invalid Super Admin credentials.'})
 
     return render(request, 'admin_login.html')
 
 
 def logout_view(request):
-    """Logout endpoint."""
+    """Logout endpoint with audit trail logging."""
+    if request.user.is_authenticated:
+        st = None if is_admin(request.user) else getattr(request.user, 'store', None)
+        record_activity(st, request.user, 'LOGOUT', 'User', request.user.id, request=request)
     logout(request)
     return redirect('landing')
 
@@ -743,6 +800,7 @@ def api_admin_verify_kyc(request, store_id):
         status = 'FAILED'
     reason = request.POST.get('failure_reason', '').strip()
 
+    old_kyc_status = store.kyc_status
     store.kyc_status = status
     if status == 'VERIFIED':
         store.kyc_failure_reason = ''
@@ -750,6 +808,12 @@ def api_admin_verify_kyc(request, store_id):
     elif status == 'FAILED':
         store.kyc_failure_reason = reason or store.kyc_failure_reason or 'Marked as failed during Admin KYC review.'
     store.save()
+    record_activity(
+        store, request.user, 'KYC_STATUS_CHANGE', 'StoreProfile', store.id,
+        old_value={'kyc_status': old_kyc_status},
+        new_value={'kyc_status': store.kyc_status, 'reason': store.kyc_failure_reason},
+        request=request,
+    )
 
     next_url = request.POST.get('next', '').strip()
     if next_url == 'kyc_review':
@@ -1036,6 +1100,24 @@ def _create_invoice_from_payload(store, data, user=None):
             store=store, client_invoice_id=client_invoice_id, invoice__isnull=True
         ).update(invoice=invoice)
 
+        # Save ActivityLog for bill creation (and Khata debit if on credit)
+        record_activity(
+            store, user, 'BILL_CREATED', 'Invoice', invoice.id,
+            new_value={
+                'invoice_number': invoice.invoice_number,
+                'grand_total': str(invoice.grand_total),
+                'payment_mode': invoice.payment_mode,
+                'status': invoice.status,
+                'payment_id': invoice.payment_id,
+            },
+        )
+        if payment_mode == 'KHATA' and customer:
+            record_activity(
+                store, user, 'KHATA_DEBIT', 'Customer', customer.id,
+                old_value={'khata_balance': str(customer.khata_balance - final_grand_total)},
+                new_value={'khata_balance': str(customer.khata_balance), 'invoice_number': invoice.invoice_number},
+            )
+
         return invoice, False
 
 
@@ -1051,6 +1133,19 @@ def api_create_invoice(request):
         data = json.loads(request.body)
     except json.JSONDecodeError:
         return JsonResponse({'error': 'Invalid JSON format'}, status=400)
+
+    today = timezone.localdate()
+    if _is_day_locked(store, today):
+        owner_password = str(data.get('owner_password') or '')
+        if not _verify_owner_password(request, store, owner_password):
+            return JsonResponse({
+                'error': f'Daily closing report for {today} is locked. Enter owner password to modify/create bills for this day.'
+            }, status=403)
+        record_activity(
+            store, request.user, 'LOCKED_DAY_BILL_OVERRIDE', 'DailyClosingReport', str(today),
+            new_value={'client_invoice_id': data.get('client_invoice_id', ''), 'action': 'new_bill_on_locked_day'},
+            request=request,
+        )
 
     try:
         invoice, was_idempotent = _create_invoice_from_payload(store, data, user=request.user)
@@ -1715,14 +1810,7 @@ def api_upi_manual_confirm(request):
         return JsonResponse({'error': 'Please enter a short reason for the manual override audit log.'}, status=400)
 
     # Verify owner permission (store owner or superuser)
-    owner_user = store.owner if store.owner else request.user
-    authorized = False
-    if owner_user and owner_user.check_password(owner_password):
-        authorized = True
-    elif request.user.is_superuser and request.user.check_password(owner_password):
-        authorized = True
-
-    if not authorized:
+    if not _verify_owner_password(request, store, owner_password):
         return JsonResponse({'error': 'Owner authorization failed: incorrect password.'}, status=403)
 
     manual_ref = f"MANUAL-{uuid.uuid4().hex[:8].upper()}"
@@ -1742,6 +1830,12 @@ def api_upi_manual_confirm(request):
                 session.razorpay_payment_id = manual_ref
                 session.paid_at = timezone.now()
                 session.save(update_fields=['status', 'razorpay_payment_id', 'paid_at'])
+
+    record_activity(
+        store, request.user, 'MANUAL_UPI_OVERRIDE', 'UpiPaymentSession', qr_id or client_invoice_id,
+        new_value={'amount': str(amount), 'reason': reason, 'payment_id': manual_ref},
+        request=request,
+    )
 
     return JsonResponse({
         'success': True,
@@ -1988,6 +2082,11 @@ def api_add_product_manual(request):
                     current_stock=stock_qty
                 )
 
+        record_activity(
+            store, request.user, 'PRODUCT_ADD' if created else 'PRODUCT_EDIT', 'Product', product.id,
+            new_value={'name': name, 'sku': sku, 'selling_price': str(selling_price), 'cost_price': str(cost_price), 'stock': stock_qty},
+            request=request,
+        )
         messages.success(request, f'Saved "{name}" (Stock: {stock_qty}, Pack Size: {pack_size}, Cost: ₹{cost_price:.2f}, Sell: ₹{selling_price:.2f}).')
         return redirect('inventory_list')
     except Exception as e:
@@ -2036,6 +2135,15 @@ def api_edit_product(request, product_id):
         elif category_id == '':
             category = None
 
+        old_snapshot = {
+            'name': product.name,
+            'sku': product.sku,
+            'pack_size': str(product.effective_pack_size),
+            'selling_price': str(product.selling_price),
+            'cost_price': str(product.cost_price),
+            'total_stock': product.total_stock,
+        }
+
         with transaction.atomic():
             product.name = name
             product.sku = sku
@@ -2077,6 +2185,18 @@ def api_edit_product(request, product_id):
                     batch.current_stock = stock_qty
                 batch.save()
 
+        new_snapshot = {
+            'name': product.name,
+            'sku': product.sku,
+            'pack_size': str(product.effective_pack_size),
+            'selling_price': str(selling_price),
+            'cost_price': str(cost_price),
+            'total_stock': product.total_stock,
+        }
+        record_activity(
+            store, request.user, 'PRODUCT_EDIT', 'Product', product.id,
+            old_value=old_snapshot, new_value=new_snapshot, request=request,
+        )
         messages.success(request, f'Updated "{product.name}" successfully.')
     except Exception as e:
         messages.error(request, f'Failed to update product: {str(e)}')
@@ -2105,7 +2225,14 @@ def api_delete_product(request, product_id):
     product = get_object_or_404(Product, id=product_id, store=store)
 
     try:
+        prod_name = product.name
+        prod_sku = product.sku
         outcome = _delete_or_archive_product(product)
+        record_activity(
+            store, request.user, 'PRODUCT_DELETE', 'Product', product_id,
+            old_value={'name': prod_name, 'sku': prod_sku, 'outcome': outcome},
+            request=request,
+        )
         msg = 'Product deleted successfully' if outcome == 'deleted' else 'Product removed from inventory (invoice history preserved)'
         return JsonResponse({'success': True, 'outcome': outcome, 'message': msg})
     except Exception as e:
@@ -2133,6 +2260,11 @@ def api_delete_selected_products(request):
                 archived_count += 1
 
         total = deleted_count + archived_count
+        record_activity(
+            store, request.user, 'PRODUCT_DELETE', 'Product', ','.join(str(x) for x in product_ids[:20]),
+            old_value={'deleted': deleted_count, 'archived': archived_count, 'count': total},
+            request=request,
+        )
         return JsonResponse({
             'success': True,
             'deleted_count': deleted_count,
@@ -2159,6 +2291,11 @@ def api_delete_all_products(request):
                 archived_count += 1
 
         total = deleted_count + archived_count
+        record_activity(
+            store, request.user, 'PRODUCT_DELETE', 'Product', 'ALL',
+            old_value={'deleted': deleted_count, 'archived': archived_count, 'count': total},
+            request=request,
+        )
         return JsonResponse({
             'success': True,
             'deleted_count': deleted_count,
@@ -2435,6 +2572,11 @@ def api_import_excel_stock(request):
                         current_stock=0 if (not created and update_mode == 'prices_only') else stock_qty
                     )
 
+        record_activity(
+            store, request.user, 'INVENTORY_IMPORT', 'Batch', '',
+            new_value={'imported': imported_count, 'updated': updated_count, 'mode': update_mode, 'file': uploaded_file.name},
+            request=request,
+        )
         return JsonResponse({
             'success': True,
             'imported_count': imported_count,
@@ -2597,6 +2739,7 @@ def api_settle_khata(request):
                 return JsonResponse({'error': f'Amount cannot exceed pending balance (₹{customer.khata_balance:.2f}).'}, status=400)
 
             is_partial = amount < customer.khata_balance
+            prev_balance = customer.khata_balance
             customer.khata_balance = max(Decimal('0.00'), customer.khata_balance - amount)
             customer.save()
 
@@ -2608,6 +2751,12 @@ def api_settle_khata(request):
                 payment_mode=payment_mode,
                 notes=notes or default_note,
                 created_by=request.user if request.user.is_authenticated else None,
+            )
+            record_activity(
+                store, request.user, 'KHATA_PAYMENT', 'Customer', customer.id,
+                old_value={'khata_balance': str(prev_balance)},
+                new_value={'khata_balance': str(customer.khata_balance), 'paid_amount': str(amount), 'mode': payment_mode},
+                request=request,
             )
 
             return JsonResponse({
@@ -2712,8 +2861,43 @@ def _parse_report_dates(request):
     return date_from, date_to
 
 
+def _materialize_recurring_expenses(store, up_to_date=None):
+    """Auto-create due monthly recurring expenses without duplicating the same month."""
+    if not store:
+        return
+    ref_date = up_to_date or timezone.localdate()
+    year_month_start = ref_date.replace(day=1)
+
+    templates = Expense.objects.filter(store=store, is_recurring=True, recurring_source__isnull=True)
+    for tpl in templates:
+        day_num = min(max(1, tpl.recurring_day or tpl.date.day or 1), 28)
+        due_date = year_month_start.replace(day=day_num)
+        # Only auto-add once the recurring day in this month has arrived and is not before original template date
+        if due_date > ref_date or due_date <= tpl.date:
+            continue
+        already_exists = Expense.objects.filter(
+            store=store,
+            date__year=ref_date.year,
+            date__month=ref_date.month,
+            recurring_source=tpl,
+        ).exists()
+        if not already_exists:
+            Expense.objects.create(
+                store=store,
+                date=due_date,
+                category=tpl.category,
+                amount=tpl.amount,
+                payment_mode=tpl.payment_mode,
+                note=f"{tpl.note or tpl.get_category_display()} (Auto-Recurring)",
+                is_recurring=False,
+                recurring_source=tpl,
+                created_by=tpl.created_by,
+            )
+
+
 def _build_sales_analytics_data(store, date_from, date_to):
-    """Compute dead-stock (unit-converted), expiry risk, low stock, and date-filtered sales metrics."""
+    """Compute dead-stock (unit-converted), expiry risk, low stock, expenses, gross & net profit."""
+    _materialize_recurring_expenses(store, up_to_date=date_to)
     today = timezone.now().date()
     days_30_ago = today - timedelta(days=30)
 
@@ -2796,6 +2980,15 @@ def _build_sales_analytics_data(store, date_from, date_to):
     gross_profit = total_revenue - total_cogs
     profit_margin_pct = (gross_profit / total_revenue * 100) if total_revenue > 0 else 0.0
 
+    # Part 5: Net Profit = Gross Profit - Store Expenses in the selected date range
+    total_expenses = (
+        Expense.objects.filter(store=store, date__gte=date_from, date__lte=date_to)
+        .aggregate(total=Sum('amount'))['total']
+        or Decimal('0.00')
+    )
+    net_profit = gross_profit - total_expenses
+    net_margin_pct = (net_profit / total_revenue * 100) if total_revenue > 0 else 0.0
+
     return {
         'store': store,
         'date_from': date_from,
@@ -2812,6 +3005,9 @@ def _build_sales_analytics_data(store, date_from, date_to):
         'total_cogs_30d': total_cogs,
         'gross_profit_30d': gross_profit,
         'profit_margin_pct': profit_margin_pct,
+        'total_expenses': total_expenses,
+        'net_profit': net_profit,
+        'net_margin_pct': net_margin_pct,
     }
 
 
@@ -2837,7 +3033,8 @@ def analytics_export_excel(request):
 
     ws.append([f"{store.name} - Sales & Profit Report ({date_from} to {date_to})"])
     ws.append(["Total Revenue (INR)", float(data['total_revenue_30d']), "Total COGS (INR)", float(data['total_cogs_30d'])])
-    ws.append(["Gross Profit (INR)", float(data['gross_profit_30d']), "GST Tax Collected (INR)", float(data['total_tax_collected'])])
+    ws.append(["Gross Profit (INR)", float(data['gross_profit_30d']), "Total Expenses (INR)", float(data['total_expenses']), "Net Profit (INR)", float(data['net_profit'])])
+    ws.append(["GST Tax Collected (INR)", float(data['total_tax_collected'])])
     ws.append([])
     ws.append(["Invoice #", "Date & Time", "Customer", "Mode", "Payment ID", "Subtotal", "GST Tax", "Grand Total"])
 
@@ -2883,7 +3080,9 @@ def analytics_export_pdf(request):
         Paragraph(
             f"Gross Revenue: Rs. {data['total_revenue_30d']:.2f} | "
             f"COGS: Rs. {data['total_cogs_30d']:.2f} | "
-            f"Gross Profit: Rs. {data['gross_profit_30d']:.2f} ({data['profit_margin_pct']:.1f}%)",
+            f"Gross Profit: Rs. {data['gross_profit_30d']:.2f} | "
+            f"Expenses: Rs. {data['total_expenses']:.2f} | "
+            f"Net Profit: Rs. {data['net_profit']:.2f}",
             styles['Heading4']
         ),
         Spacer(1, 12),
@@ -2923,4 +3122,701 @@ def invoice_print_view(request, invoice_id):
     """View to print A4 or 58mm thermal invoice."""
     store = get_user_store(request)
     invoice = get_object_or_404(Invoice.objects.prefetch_related('items__product', 'items__batch'), id=invoice_id, store=store)
+    if request.GET.get('reprint') == '1':
+        record_activity(
+            store, request.user, 'BILL_REPRINT', 'Invoice', invoice.id,
+            new_value={'invoice_number': invoice.invoice_number, 'grand_total': str(invoice.grand_total)},
+            request=request,
+        )
     return render(request, 'invoice_print.html', {'invoice': invoice, 'store': store})
+
+
+# ==========================================
+# PART 5: EXPENSES, ACTIVITY LOG & DAILY CLOSING REPORT
+# ==========================================
+
+def _parse_expense_filters(request):
+    """Read date range, category, and search query filters cleanly for expense pages/exports."""
+    today = timezone.localdate()
+    default_from = today.replace(day=1)
+    q = request.GET.get('q', '').strip()
+    cat = request.GET.get('category', '').strip().upper()
+    from_str = request.GET.get('date_from', '').strip()
+    to_str = request.GET.get('date_to', '').strip()
+    try:
+        date_from = datetime.strptime(from_str, '%Y-%m-%d').date() if from_str else default_from
+    except ValueError:
+        date_from = default_from
+    try:
+        date_to = datetime.strptime(to_str, '%Y-%m-%d').date() if to_str else today
+    except ValueError:
+        date_to = today
+    if date_from > date_to:
+        date_from, date_to = date_to, date_from
+    return q, cat, date_from, date_to
+
+
+@login_required
+def expenses_view(request):
+    """Store Expense Tracker with pagination, filters, and monthly category summary chart."""
+    store = get_user_store(request)
+    _materialize_recurring_expenses(store)
+    q, cat, date_from, date_to = _parse_expense_filters(request)
+
+    qs = Expense.objects.filter(store=store, date__gte=date_from, date__lte=date_to)
+    if cat:
+        qs = qs.filter(category=cat)
+    if q:
+        qs = qs.filter(Q(note__icontains=q) | Q(category__icontains=q))
+
+    filtered_total = qs.aggregate(total=Sum('amount'))['total'] or Decimal('0.00')
+    paginator = Paginator(qs.select_related('created_by'), 20)
+    page_obj = paginator.get_page(request.GET.get('page', 1))
+
+    # Monthly summary for current month grouped by category (for cards and chart)
+    today = timezone.localdate()
+    month_start = today.replace(day=1)
+    month_qs = Expense.objects.filter(store=store, date__gte=month_start, date__lte=today)
+    month_total = month_qs.aggregate(total=Sum('amount'))['total'] or Decimal('0.00')
+
+    label_map = dict(Expense.CATEGORY_CHOICES)
+    cat_totals_raw = month_qs.values('category').annotate(total=Sum('amount')).order_by('-total')
+    category_summary = [
+        {
+            'code': row['category'],
+            'label': label_map.get(row['category'], row['category']),
+            'total': float(row['total'] or 0),
+        }
+        for row in cat_totals_raw
+    ]
+
+    return render(request, 'expenses.html', {
+        'store': store,
+        'page_obj': page_obj,
+        'filtered_total': filtered_total,
+        'filtered_count': qs.count(),
+        'month_total': month_total,
+        'category_summary_json': json.dumps(category_summary),
+        'category_summary': category_summary,
+        'category_choices': Expense.CATEGORY_CHOICES,
+        'payment_modes': Expense.PAYMENT_MODES,
+        'query': q,
+        'selected_category': cat,
+        'date_from': date_from.strftime('%Y-%m-%d'),
+        'date_to': date_to.strftime('%Y-%m-%d'),
+    })
+
+
+@login_required
+@require_http_methods(["POST"])
+def api_expense_save(request):
+    """Create or edit an expense entry scoped to the logged-in store."""
+    store = get_user_store(request)
+    try:
+        data = json.loads(request.body) if 'application/json' in (request.content_type or '') else request.POST
+    except json.JSONDecodeError:
+        return JsonResponse({'error': 'Invalid JSON payload'}, status=400)
+
+    expense_id = str(data.get('expense_id', '')).strip()
+    date_str = str(data.get('date', '')).strip()
+    category = str(data.get('category', 'OTHER')).strip().upper()
+    payment_mode = str(data.get('payment_mode', 'CASH')).strip().upper()
+    note = str(data.get('note', '')).strip()[:255]
+    amount = _parse_decimal(data.get('amount'), '0.00')
+    is_recurring = str(data.get('is_recurring', '')).lower() in ('true', '1', 'on', 'yes')
+
+    if category not in dict(Expense.CATEGORY_CHOICES):
+        category = 'OTHER'
+    if payment_mode not in dict(Expense.PAYMENT_MODES):
+        payment_mode = 'CASH'
+    if amount <= Decimal('0.00'):
+        return JsonResponse({'error': 'Expense amount must be greater than zero.'}, status=400)
+
+    try:
+        exp_date = datetime.strptime(date_str, '%Y-%m-%d').date() if date_str else timezone.localdate()
+    except ValueError:
+        return JsonResponse({'error': 'Invalid expense date format (use YYYY-MM-DD).'}, status=400)
+
+    rec_day = None
+    if is_recurring:
+        raw_day = _parse_int(data.get('recurring_day'), exp_date.day)
+        rec_day = min(max(1, raw_day), 28)
+
+    if expense_id:
+        exp = get_object_or_404(Expense, id=expense_id, store=store)
+        old_val = {
+            'date': str(exp.date),
+            'category': exp.category,
+            'amount': str(exp.amount),
+            'payment_mode': exp.payment_mode,
+            'note': exp.note,
+        }
+        exp.date = exp_date
+        exp.category = category
+        exp.amount = amount
+        exp.payment_mode = payment_mode
+        exp.note = note
+        exp.is_recurring = is_recurring
+        exp.recurring_day = rec_day
+        exp.save()
+        record_activity(
+            store, request.user, 'EXPENSE_EDIT', 'Expense', exp.id,
+            old_value=old_val,
+            new_value={'date': str(exp.date), 'category': exp.category, 'amount': str(exp.amount), 'payment_mode': exp.payment_mode, 'note': exp.note},
+            request=request,
+        )
+        msg = 'Expense updated successfully.'
+    else:
+        exp = Expense.objects.create(
+            store=store,
+            date=exp_date,
+            category=category,
+            amount=amount,
+            payment_mode=payment_mode,
+            note=note,
+            is_recurring=is_recurring,
+            recurring_day=rec_day,
+            created_by=request.user,
+        )
+        record_activity(
+            store, request.user, 'EXPENSE_ADD', 'Expense', exp.id,
+            new_value={'date': str(exp.date), 'category': exp.category, 'amount': str(exp.amount), 'payment_mode': exp.payment_mode, 'note': exp.note},
+            request=request,
+        )
+        msg = 'Expense recorded successfully.'
+
+    return JsonResponse({'success': True, 'expense_id': exp.id, 'message': msg})
+
+
+@login_required
+@require_http_methods(["POST"])
+def api_expense_delete(request, expense_id):
+    """Delete an expense belonging to the current store and log it."""
+    store = get_user_store(request)
+    exp = get_object_or_404(Expense, id=expense_id, store=store)
+    old_val = {'date': str(exp.date), 'category': exp.category, 'amount': str(exp.amount), 'note': exp.note}
+    exp.delete()
+    record_activity(
+        store, request.user, 'EXPENSE_DELETE', 'Expense', expense_id,
+        old_value=old_val, request=request,
+    )
+    return JsonResponse({'success': True, 'message': 'Expense deleted.'})
+
+
+@login_required
+def expenses_export_excel(request):
+    """Export filtered expenses to an Excel (.xlsx) workbook."""
+    store = get_user_store(request)
+    q, cat, date_from, date_to = _parse_expense_filters(request)
+    qs = Expense.objects.filter(store=store, date__gte=date_from, date__lte=date_to)
+    if cat:
+        qs = qs.filter(category=cat)
+    if q:
+        qs = qs.filter(Q(note__icontains=q) | Q(category__icontains=q))
+
+    total = qs.aggregate(total=Sum('amount'))['total'] or Decimal('0.00')
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Expenses"
+    ws.append([f"{store.name} - Expenses ({date_from} to {date_to})"])
+    ws.append(["Total Expenses (INR)", float(total)])
+    ws.append([])
+    ws.append(["Date", "Category", "Payment Mode", "Amount (INR)", "Recurring", "Note"])
+    for exp in qs:
+        ws.append([str(exp.date), exp.get_category_display(), exp.payment_mode, float(exp.amount), "Yes" if exp.is_recurring else "No", exp.note])
+
+    buffer = io.BytesIO()
+    wb.save(buffer)
+    buffer.seek(0)
+    response = HttpResponse(buffer.getvalue(), content_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    response['Content-Disposition'] = f'attachment; filename="expenses_{date_from}_{date_to}.xlsx"'
+    return response
+
+
+@login_required
+def expenses_export_pdf(request):
+    """Export filtered expenses as a formatted PDF file."""
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+    store = get_user_store(request)
+    q, cat, date_from, date_to = _parse_expense_filters(request)
+    qs = Expense.objects.filter(store=store, date__gte=date_from, date__lte=date_to)
+    if cat:
+        qs = qs.filter(category=cat)
+    if q:
+        qs = qs.filter(Q(note__icontains=q) | Q(category__icontains=q))
+
+    total = qs.aggregate(total=Sum('amount'))['total'] or Decimal('0.00')
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(buffer, pagesize=A4)
+    styles = getSampleStyleSheet()
+    elements = [
+        Paragraph(f"<b>{store.name} - Expense Report</b>", styles['Title']),
+        Paragraph(f"Period: {date_from} to {date_to} | Total Expenses: Rs. {total:.2f}", styles['Normal']),
+        Spacer(1, 12),
+    ]
+    rows = [["Date", "Category", "Mode", "Note", "Amount (Rs.)"]]
+    for exp in qs[:250]:
+        rows.append([str(exp.date), exp.get_category_display(), exp.payment_mode, (exp.note or '-')[:35], f"{exp.amount:.2f}"])
+    tbl = Table(rows, repeatRows=1)
+    tbl.setStyle(TableStyle([
+        ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#0f172a')),
+        ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
+        ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+        ('GRID', (0, 0), (-1, -1), 0.5, colors.grey),
+        ('FONTSIZE', (0, 0), (-1, -1), 8),
+        ('ALIGN', (4, 1), (4, -1), 'RIGHT'),
+    ]))
+    elements.append(tbl)
+    doc.build(elements)
+    buffer.seek(0)
+    response = HttpResponse(buffer.getvalue(), content_type='application/pdf')
+    response['Content-Disposition'] = f'attachment; filename="expenses_{date_from}_{date_to}.pdf"'
+    return response
+
+
+@login_required
+@require_http_methods(["POST"])
+def api_cancel_invoice(request, invoice_id):
+    """Cancel/refund a store bill, restock units, and enforce day-lock owner verification."""
+    store = get_user_store(request)
+    invoice = get_object_or_404(Invoice.objects.prefetch_related('items__product', 'items__batch'), id=invoice_id, store=store)
+    if invoice.status == 'CANCELLED':
+        return JsonResponse({'error': 'Bill is already cancelled.'}, status=400)
+
+    try:
+        data = json.loads(request.body) if 'application/json' in (request.content_type or '') else request.POST
+    except json.JSONDecodeError:
+        return JsonResponse({'error': 'Invalid JSON payload'}, status=400)
+
+    bill_date = timezone.localtime(invoice.created_at).date()
+    reason = str(data.get('reason', '')).strip() or 'Cancelled/Refunded by store'
+    if _is_day_locked(store, bill_date):
+        owner_password = str(data.get('owner_password', ''))
+        if not _verify_owner_password(request, store, owner_password):
+            return JsonResponse({
+                'error': f'Day {bill_date} is closed & locked. Owner password is required to cancel or refund this bill.',
+                'requires_owner_password': True,
+            }, status=403)
+        record_activity(
+            store, request.user, 'LOCKED_DAY_BILL_OVERRIDE', 'DailyClosingReport', str(bill_date),
+            new_value={'invoice_number': invoice.invoice_number, 'reason': reason},
+            request=request,
+        )
+
+    old_status = invoice.status
+    with transaction.atomic():
+        for item in invoice.items.all():
+            if item.batch:
+                restore_units = max(1, int((Decimal(item.quantity) * item.product.effective_pack_size).quantize(Decimal('1'))))
+                item.batch.current_stock += restore_units
+                item.batch.save(update_fields=['current_stock'])
+
+        if invoice.payment_mode == 'KHATA' and invoice.customer and invoice.khata_amount > 0:
+            cust = invoice.customer
+            cust.khata_balance = max(Decimal('0.00'), cust.khata_balance - invoice.khata_amount)
+            cust.save(update_fields=['khata_balance'])
+            KhataLedger.objects.create(
+                customer=cust,
+                entry_type='CREDIT',
+                amount=invoice.khata_amount,
+                invoice=invoice,
+                payment_mode='CASH',
+                notes=f"Reversal for cancelled {invoice.invoice_number}: {reason}",
+                created_by=request.user,
+            )
+
+        invoice.status = 'CANCELLED'
+        invoice.save(update_fields=['status'])
+
+    record_activity(
+        store, request.user, 'BILL_REFUNDED', 'Invoice', invoice.id,
+        old_value={'status': old_status, 'grand_total': str(invoice.grand_total)},
+        new_value={'status': 'CANCELLED', 'reason': reason},
+        request=request,
+    )
+    return JsonResponse({'success': True, 'message': f'Invoice {invoice.invoice_number} cancelled and stock restored.'})
+
+
+@login_required
+def activity_log_view(request):
+    """Owner-only read-only Activity Log page with filters, search, and pagination."""
+    store = get_user_store(request)
+    if not _is_store_owner(request, store):
+        raise PermissionDenied("Only the shop owner can view the Activity Log.")
+
+    q = request.GET.get('q', '').strip()
+    action = request.GET.get('action', '').strip().upper()
+    user_id = request.GET.get('user_id', '').strip()
+    from_str = request.GET.get('date_from', '').strip()
+    to_str = request.GET.get('date_to', '').strip()
+
+    qs = ActivityLog.objects.filter(store=store).select_related('user')
+    if action:
+        qs = qs.filter(action=action)
+    if user_id:
+        qs = qs.filter(user_id=user_id)
+    if from_str:
+        try:
+            qs = qs.filter(timestamp__date__gte=datetime.strptime(from_str, '%Y-%m-%d').date())
+        except ValueError:
+            pass
+    if to_str:
+        try:
+            qs = qs.filter(timestamp__date__lte=datetime.strptime(to_str, '%Y-%m-%d').date())
+        except ValueError:
+            pass
+    if q:
+        qs = qs.filter(
+            Q(username_snapshot__icontains=q)
+            | Q(entity_type__icontains=q)
+            | Q(entity_id__icontains=q)
+            | Q(old_value__icontains=q)
+            | Q(new_value__icontains=q)
+            | Q(action__icontains=q)
+        )
+
+    paginator = Paginator(qs, 25)
+    page_obj = paginator.get_page(request.GET.get('page', 1))
+
+    distinct_actions = ActivityLog.objects.filter(store=store).values_list('action', flat=True).distinct().order_by('action')
+    distinct_user_ids = ActivityLog.objects.filter(store=store, user__isnull=False).values_list('user_id', flat=True).distinct()
+    log_users = User.objects.filter(id__in=distinct_user_ids).order_by('username')
+
+    return render(request, 'activity_log.html', {
+        'store': store,
+        'page_obj': page_obj,
+        'total_logs': qs.count(),
+        'distinct_actions': distinct_actions,
+        'log_users': log_users,
+        'query': q,
+        'selected_action': action,
+        'selected_user_id': user_id,
+        'date_from': from_str,
+        'date_to': to_str,
+    })
+
+
+def _build_daily_closing_data(store, target_date):
+    """Compute sales, mode breakdown, expenses, Khata recovery, cash in hand, top 5, and low stock for a day."""
+    _materialize_recurring_expenses(store, up_to_date=target_date)
+
+    day_invoices = Invoice.objects.filter(
+        store=store,
+        created_at__date=target_date,
+    ).exclude(status='CANCELLED')
+
+    total_sales = day_invoices.aggregate(total=Sum('grand_total'))['total'] or Decimal('0.00')
+    bills_count = day_invoices.count()
+    cash_sales = day_invoices.filter(payment_mode='CASH').aggregate(total=Sum('grand_total'))['total'] or Decimal('0.00')
+    upi_sales = day_invoices.filter(payment_mode='UPI').aggregate(total=Sum('grand_total'))['total'] or Decimal('0.00')
+    card_sales = day_invoices.filter(payment_mode='CARD').aggregate(total=Sum('grand_total'))['total'] or Decimal('0.00')
+    khata_sales = day_invoices.filter(payment_mode='KHATA').aggregate(total=Sum('grand_total'))['total'] or Decimal('0.00')
+
+    day_expenses_qs = Expense.objects.filter(store=store, date=target_date)
+    total_expenses = day_expenses_qs.aggregate(total=Sum('amount'))['total'] or Decimal('0.00')
+    cash_expenses = day_expenses_qs.filter(payment_mode='CASH').aggregate(total=Sum('amount'))['total'] or Decimal('0.00')
+
+    khata_credits = KhataLedger.objects.filter(
+        customer__store=store,
+        entry_type='CREDIT',
+        created_at__date=target_date,
+        invoice__isnull=True,
+    )
+    khata_collected = khata_credits.aggregate(total=Sum('amount'))['total'] or Decimal('0.00')
+    cash_khata_collected = khata_credits.filter(payment_mode='CASH').aggregate(total=Sum('amount'))['total'] or Decimal('0.00')
+
+    expected_cash_in_hand = cash_sales + cash_khata_collected - cash_expenses
+
+    top_items_qs = (
+        InvoiceItem.objects.filter(invoice__in=day_invoices)
+        .values('product__name', 'product__sku')
+        .annotate(total_qty=Sum('quantity'), total_amt=Sum('total_amount'))
+        .order_by('-total_qty', '-total_amt')[:5]
+    )
+    top_products = [
+        {
+            'name': row['product__name'],
+            'sku': row['product__sku'],
+            'qty': int(row['total_qty'] or 0),
+            'revenue': float(row['total_amt'] or 0),
+        }
+        for row in top_items_qs
+    ]
+
+    all_active = Product.objects.filter(store=store, is_active=True).prefetch_related('batches')
+    low_stock_items = [
+        {
+            'id': p.id,
+            'name': p.name,
+            'sku': p.sku,
+            'stock': p.total_stock,
+            'unit': p.unit,
+            'min_alert': p.min_stock_alert,
+        }
+        for p in all_active
+        if p.is_low_stock
+    ][:15]
+
+    return {
+        'closing_date': target_date,
+        'total_sales': total_sales,
+        'bills_count': bills_count,
+        'cash_sales': cash_sales,
+        'upi_sales': upi_sales,
+        'card_sales': card_sales,
+        'khata_sales': khata_sales,
+        'total_expenses': total_expenses,
+        'cash_expenses': cash_expenses,
+        'khata_collected': khata_collected,
+        'cash_khata_collected': cash_khata_collected,
+        'expected_cash_in_hand': expected_cash_in_hand,
+        'top_products': top_products,
+        'low_stock_items': low_stock_items,
+    }
+
+
+@login_required
+def daily_closing_view(request):
+    """Daily Closing Report ('Close Day') page with cash reconciliation, print & WhatsApp share."""
+    store = get_user_store(request)
+    date_str = request.GET.get('date', '').strip()
+    try:
+        target_date = datetime.strptime(date_str, '%Y-%m-%d').date() if date_str else timezone.localdate()
+    except ValueError:
+        target_date = timezone.localdate()
+
+    data = _build_daily_closing_data(store, target_date)
+    existing_report = DailyClosingReport.objects.filter(store=store, closing_date=target_date).first()
+
+    # Build WhatsApp summary text for instant 1-click owner share (no paid API required)
+    wa_lines = [
+        f"*{store.name} - Daily Closing ({target_date})*",
+        f"Total Sales: Rs.{data['total_sales']:.2f} ({data['bills_count']} bills)",
+        f"Cash: Rs.{data['cash_sales']:.2f} | UPI: Rs.{data['upi_sales']:.2f} | Card: Rs.{data['card_sales']:.2f} | Khata: Rs.{data['khata_sales']:.2f}",
+        f"Khata Collected: Rs.{data['khata_collected']:.2f} | Expenses: Rs.{data['total_expenses']:.2f}",
+        f"Expected Cash in Hand: Rs.{data['expected_cash_in_hand']:.2f}",
+    ]
+    if existing_report:
+        wa_lines.append(
+            f"Actual Cash: Rs.{existing_report.actual_cash_counted:.2f} (Diff: Rs.{existing_report.cash_difference:+.2f}) [LOCKED]"
+        )
+    wa_text = urllib.parse.quote("\n".join(wa_lines))
+    owner_phone = ''.join(filter(str.isdigit, store.phone or ''))
+    if len(owner_phone) == 10:
+        owner_phone = f"91{owner_phone}"
+    whatsapp_url = f"https://wa.me/{owner_phone}?text={wa_text}" if owner_phone else f"https://wa.me/?text={wa_text}"
+
+    return render(request, 'daily_closing.html', {
+        'store': store,
+        'target_date': target_date.strftime('%Y-%m-%d'),
+        'data': data,
+        'existing_report': existing_report,
+        'whatsapp_url': whatsapp_url,
+        'summary_share_text': "\n".join(wa_lines),
+    })
+
+
+@login_required
+@require_http_methods(["POST"])
+def api_close_day(request):
+    """Save reconciliation count and lock the closing report for a given date."""
+    store = get_user_store(request)
+    try:
+        payload = json.loads(request.body) if 'application/json' in (request.content_type or '') else request.POST
+    except json.JSONDecodeError:
+        return JsonResponse({'error': 'Invalid JSON payload'}, status=400)
+
+    date_str = str(payload.get('closing_date', '')).strip()
+    try:
+        target_date = datetime.strptime(date_str, '%Y-%m-%d').date() if date_str else timezone.localdate()
+    except ValueError:
+        return JsonResponse({'error': 'Invalid closing date.'}, status=400)
+
+    existing = DailyClosingReport.objects.filter(store=store, closing_date=target_date).first()
+    if existing and existing.is_locked:
+        owner_password = str(payload.get('owner_password', ''))
+        if not _verify_owner_password(request, store, owner_password):
+            return JsonResponse({
+                'error': f'{target_date} is already closed & locked. Enter owner password to re-close/update.',
+                'requires_owner_password': True,
+            }, status=403)
+
+    actual_cash = _parse_decimal(payload.get('actual_cash_counted'), '0.00')
+    notes = str(payload.get('notes', '')).strip()[:255]
+    data = _build_daily_closing_data(store, target_date)
+    cash_diff = actual_cash - data['expected_cash_in_hand']
+
+    report, created = DailyClosingReport.objects.update_or_create(
+        store=store,
+        closing_date=target_date,
+        defaults={
+            'total_sales': data['total_sales'],
+            'bills_count': data['bills_count'],
+            'cash_sales': data['cash_sales'],
+            'upi_sales': data['upi_sales'],
+            'card_sales': data['card_sales'],
+            'khata_sales': data['khata_sales'],
+            'total_expenses': data['total_expenses'],
+            'cash_expenses': data['cash_expenses'],
+            'khata_collected': data['khata_collected'],
+            'cash_khata_collected': data['cash_khata_collected'],
+            'expected_cash_in_hand': data['expected_cash_in_hand'],
+            'actual_cash_counted': actual_cash,
+            'cash_difference': cash_diff,
+            'top_products_json': json.dumps(data['top_products']),
+            'low_stock_json': json.dumps(data['low_stock_items']),
+            'notes': notes,
+            'is_locked': True,
+            'closed_by': request.user,
+        },
+    )
+
+    record_activity(
+        store, request.user, 'DAY_CLOSED', 'DailyClosingReport', report.id,
+        new_value={
+            'date': str(target_date),
+            'total_sales': str(data['total_sales']),
+            'expected_cash': str(data['expected_cash_in_hand']),
+            'actual_cash': str(actual_cash),
+            'difference': str(cash_diff),
+        },
+        request=request,
+    )
+    return JsonResponse({
+        'success': True,
+        'report_id': report.id,
+        'cash_difference': float(cash_diff),
+        'message': f'Day {target_date} closed & locked successfully!',
+    })
+
+
+@login_required
+def closing_history_view(request):
+    """Paginated list of past daily closing reports for this shop."""
+    store = get_user_store(request)
+    qs = DailyClosingReport.objects.filter(store=store).select_related('closed_by')
+    paginator = Paginator(qs, 20)
+    page_obj = paginator.get_page(request.GET.get('page', 1))
+    return render(request, 'closing_history.html', {'store': store, 'page_obj': page_obj})
+
+
+@login_required
+def closing_export_pdf(request):
+    """Export daily closing report summary as a printable PDF."""
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import getSampleStyleSheet
+    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+    store = get_user_store(request)
+    date_str = request.GET.get('date', '').strip()
+    try:
+        target_date = datetime.strptime(date_str, '%Y-%m-%d').date() if date_str else timezone.localdate()
+    except ValueError:
+        target_date = timezone.localdate()
+
+    data = _build_daily_closing_data(store, target_date)
+    report = DailyClosingReport.objects.filter(store=store, closing_date=target_date).first()
+
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(buffer, pagesize=A4)
+    styles = getSampleStyleSheet()
+    elements = [
+        Paragraph(f"<b>{store.name} - Daily Closing Report</b>", styles['Title']),
+        Paragraph(f"Date: {target_date} | Status: {'LOCKED' if (report and report.is_locked) else 'OPEN'}", styles['Normal']),
+        Spacer(1, 12),
+    ]
+
+    summary_rows = [
+        ["Metric", "Value"],
+        ["Total Sales (Bills)", f"Rs. {data['total_sales']:.2f} ({data['bills_count']} bills)"],
+        ["Cash Sales", f"Rs. {data['cash_sales']:.2f}"],
+        ["UPI Sales", f"Rs. {data['upi_sales']:.2f}"],
+        ["Card Sales", f"Rs. {data['card_sales']:.2f}"],
+        ["Khata Credit Sales", f"Rs. {data['khata_sales']:.2f}"],
+        ["Khata Collected (Cash / Total)", f"Rs. {data['cash_khata_collected']:.2f} / Rs. {data['khata_collected']:.2f}"],
+        ["Expenses (Cash / Total)", f"Rs. {data['cash_expenses']:.2f} / Rs. {data['total_expenses']:.2f}"],
+        ["Expected Net Cash in Hand", f"Rs. {data['expected_cash_in_hand']:.2f}"],
+    ]
+    if report:
+        summary_rows.append(["Actual Cash Counted", f"Rs. {report.actual_cash_counted:.2f}"])
+        summary_rows.append(["Cash Difference (Short/Excess)", f"Rs. {report.cash_difference:+.2f}"])
+
+    tbl = Table(summary_rows, repeatRows=1)
+    tbl.setStyle(TableStyle([
+        ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#0f172a')),
+        ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
+        ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+        ('GRID', (0, 0), (-1, -1), 0.5, colors.grey),
+        ('FONTSIZE', (0, 0), (-1, -1), 9),
+    ]))
+    elements.append(tbl)
+
+    if data['top_products']:
+        elements.append(Spacer(1, 14))
+        elements.append(Paragraph("<b>Top 5 Selling Products</b>", styles['Heading4']))
+        top_rows = [["Product", "Qty Sold", "Revenue (Rs.)"]]
+        for tp in data['top_products']:
+            top_rows.append([tp['name'][:35], str(tp['qty']), f"{tp['revenue']:.2f}"])
+        top_tbl = Table(top_rows, repeatRows=1)
+        top_tbl.setStyle(TableStyle([
+            ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#16a34a')),
+            ('TEXTCOLOR', (0, 0), (-1, 0), colors.white),
+            ('GRID', (0, 0), (-1, -1), 0.5, colors.grey),
+            ('FONTSIZE', (0, 0), (-1, -1), 8),
+        ]))
+        elements.append(top_tbl)
+
+    doc.build(elements)
+    buffer.seek(0)
+    response = HttpResponse(buffer.getvalue(), content_type='application/pdf')
+    response['Content-Disposition'] = f'attachment; filename="daily_closing_{target_date}.pdf"'
+    return response
+
+
+# ==========================================
+# BARCODE GENERATOR & PRINTABLE STICKERS
+# ==========================================
+
+def _generate_code128_svg(code_value):
+    """Render a crisp Code-128 barcode SVG string for a product SKU."""
+    from reportlab.graphics.barcode import createBarcodeDrawing
+
+    safe_val = ''.join(ch for ch in str(code_value or 'VS0001') if 32 <= ord(ch) <= 126)[:48] or 'VS0001'
+    drawing = createBarcodeDrawing('Code128', value=safe_val, barWidth=1.35, barHeight=46, humanReadable=False)
+    svg_raw = drawing.asString('svg')
+    if isinstance(svg_raw, bytes):
+        svg_raw = svg_raw.decode('utf-8', errors='ignore')
+    # Strip XML declaration so SVG embeds cleanly inside HTML templates
+    return re.sub(r'^<\?xml[^>]*\?>\s*<!DOCTYPE[^>]*>\s*', '', svg_raw).strip()
+
+
+@login_required
+def api_product_barcode_svg(request, product_id):
+    """Return vector SVG Code-128 barcode image for a store's product SKU."""
+    store = get_user_store(request)
+    product = get_object_or_404(Product, id=product_id, store=store)
+    svg_markup = _generate_code128_svg(product.sku)
+    return HttpResponse(svg_markup, content_type='image/svg+xml')
+
+
+@login_required
+def barcode_labels_print_view(request):
+    """Render printable A4 barcode sticker sheet for selected or all active products."""
+    store = get_user_store(request)
+    ids_raw = request.GET.get('ids', '').strip()
+    qs = Product.objects.filter(store=store, is_active=True).prefetch_related('batches').order_by('name')
+    if ids_raw:
+        id_list = [int(x) for x in ids_raw.split(',') if x.strip().isdigit()]
+        if id_list:
+            qs = qs.filter(id__in=id_list)
+
+    labels = [
+        {'product': prod, 'barcode_svg': _generate_code128_svg(prod.sku)}
+        for prod in qs[:200]
+    ]
+    return render(request, 'barcode_labels.html', {'store': store, 'labels': labels})

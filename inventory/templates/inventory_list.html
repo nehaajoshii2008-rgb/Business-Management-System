@@ -48,6 +48,9 @@
                         <i class="bi bi-plus-lg me-1"></i><span data-i18n="inv_add_product">Add Product Manually</span>
                     </button>
                     {% if total_products_count > 0 %}
+                    <button type="button" class="btn btn-dark fw-bold" onclick="printBarcodes()">
+                        <i class="bi bi-upc-scan me-1"></i>Print Barcodes
+                    </button>
                     <button type="button" class="btn btn-outline-danger fw-bold d-none" id="btn-delete-selected" onclick="deleteSelectedProducts()">
                         <i class="bi bi-trash me-1"></i><span data-i18n="inv_delete_selected">Delete Selected</span> (<span id="selected-count">0</span>)
                     </button>
@@ -187,6 +190,9 @@
                                     {% endfor %}
                                 </td>
                                 <td class="text-end text-nowrap">
+                                    <a href="{% url 'barcode_labels_print' %}?ids={{ prod.id }}" target="_blank" class="btn btn-sm btn-outline-dark me-1" title="Generate & Print Barcode">
+                                        <i class="bi bi-upc-scan me-1"></i>Barcode
+                                    </a>
                                     <button type="button" class="btn btn-sm btn-outline-primary me-1"
                                         data-id="{{ prod.id }}"
                                         data-name="{{ prod.name }}"
@@ -307,7 +313,11 @@
                     </div>
                     <div class="col-md-5">
                         <label class="form-label small fw-bold">SKU / Barcode *</label>
-                        <input type="text" name="sku" class="form-control" placeholder="8901234567890" required>
+                        <div class="input-group">
+                            <input type="text" name="sku" id="add-sku-input" class="form-control" placeholder="8901234567890" required>
+                            <button type="button" class="btn btn-outline-secondary btn-sm" onclick="generateRandomSku()" title="Generate Unique Barcode">Auto</button>
+                            <button type="button" class="btn btn-outline-success btn-sm" onclick="scanSkuWithCamera()" title="Scan Existing Product with Camera"><i class="bi bi-camera-video"></i></button>
+                        </div>
                     </div>
                 </div>
 
@@ -563,6 +573,30 @@
 {% block extra_js %}
 <script>
     let currentEditInitialStock = '0';
+
+    function printBarcodes() {
+        const ids = Array.from(document.querySelectorAll('.product-checkbox:checked')).map(cb => cb.value);
+        const url = ids.length > 0
+            ? `/inventory/barcodes/print/?ids=${encodeURIComponent(ids.join(','))}`
+            : `/inventory/barcodes/print/`;
+        window.open(url, '_blank');
+    }
+
+    function generateRandomSku() {
+        const code = 'VS' + Date.now().toString().slice(-8) + Math.floor(10 + Math.random() * 90);
+        document.getElementById('add-sku-input').value = code;
+    }
+
+    function scanSkuWithCamera() {
+        if (typeof window.openCameraBarcodeScanner !== 'function') {
+            showToast('Camera scanner not loaded yet.', 'warning');
+            return;
+        }
+        window.openCameraBarcodeScanner((scannedCode) => {
+            document.getElementById('add-sku-input').value = scannedCode;
+            showToast(`Scanned SKU: ${scannedCode}`, 'success');
+        });
+    }
 
     function onEditBatchActionChange() {
         const action = document.getElementById('edit-batch-action').value;

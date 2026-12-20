@@ -434,3 +434,95 @@ class KycVerificationAttempt(models.Model):
 
     class Meta:
         ordering = ['-created_at']
+
+
+class Expense(models.Model):
+    """Daily and recurring store expenses tracked per shop."""
+    CATEGORY_CHOICES = [
+        ('RENT', 'Rent'),
+        ('SALARY', 'Salary'),
+        ('ELECTRICITY', 'Electricity'),
+        ('TRANSPORT', 'Transport'),
+        ('PURCHASE', 'Purchase'),
+        ('MAINTENANCE', 'Maintenance'),
+        ('OTHER', 'Other'),
+    ]
+
+    PAYMENT_MODES = [
+        ('CASH', 'Cash'),
+        ('UPI', 'UPI'),
+        ('CARD', 'Card'),
+    ]
+
+    store = models.ForeignKey(StoreProfile, on_delete=models.CASCADE, related_name='expenses')
+    date = models.DateField(default=timezone.localdate, db_index=True)
+    category = models.CharField(max_length=20, choices=CATEGORY_CHOICES, default='OTHER', db_index=True)
+    amount = models.DecimalField(max_digits=10, decimal_places=2)
+    payment_mode = models.CharField(max_length=15, choices=PAYMENT_MODES, default='CASH')
+    note = models.CharField(max_length=255, blank=True, default='')
+    is_recurring = models.BooleanField(default=False, help_text="Repeat automatically every month")
+    recurring_day = models.PositiveSmallIntegerField(null=True, blank=True, help_text="Day of month (1-28) for auto-adding")
+    recurring_source = models.ForeignKey(
+        'self', on_delete=models.SET_NULL, null=True, blank=True, related_name='generated_occurrences'
+    )
+    created_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self):
+        return f"{self.get_category_display()} - ₹{self.amount} ({self.date})"
+
+    class Meta:
+        ordering = ['-date', '-created_at']
+
+
+class ActivityLog(models.Model):
+    """Immutable audit log of shop operations (read-only from UI)."""
+    store = models.ForeignKey(StoreProfile, on_delete=models.CASCADE, related_name='activity_logs', null=True, blank=True)
+    user = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True)
+    username_snapshot = models.CharField(max_length=150, blank=True, default='')
+    action = models.CharField(max_length=60, db_index=True)
+    entity_type = models.CharField(max_length=50, db_index=True)
+    entity_id = models.CharField(max_length=64, blank=True, default='')
+    old_value = models.TextField(blank=True, default='')
+    new_value = models.TextField(blank=True, default='')
+    ip_address = models.CharField(max_length=64, blank=True, default='')
+    timestamp = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    def __str__(self):
+        actor = self.username_snapshot or (self.user.username if self.user else 'System')
+        return f"[{self.timestamp:%Y-%m-%d %H:%M}] {actor}: {self.action} ({self.entity_type} #{self.entity_id})"
+
+    class Meta:
+        ordering = ['-timestamp']
+
+
+class DailyClosingReport(models.Model):
+    """End-of-day register summary, cash reconciliation, and day-lock status per shop."""
+    store = models.ForeignKey(StoreProfile, on_delete=models.CASCADE, related_name='closing_reports')
+    closing_date = models.DateField(db_index=True)
+    total_sales = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
+    bills_count = models.IntegerField(default=0)
+    cash_sales = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
+    upi_sales = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
+    card_sales = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
+    khata_sales = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
+    total_expenses = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
+    cash_expenses = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
+    khata_collected = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
+    cash_khata_collected = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
+    expected_cash_in_hand = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
+    actual_cash_counted = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
+    cash_difference = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
+    top_products_json = models.TextField(blank=True, default='[]')
+    low_stock_json = models.TextField(blank=True, default='[]')
+    notes = models.CharField(max_length=255, blank=True, default='')
+    is_locked = models.BooleanField(default=True)
+    closed_by = models.ForeignKey(User, on_delete=models.SET_NULL, null=True, blank=True)
+    closed_at = models.DateTimeField(auto_now_add=True)
+
+    def __str__(self):
+        return f"{self.store.name} Closing ({self.closing_date}) - ₹{self.total_sales}"
+
+    class Meta:
+        ordering = ['-closing_date', '-closed_at']
+        unique_together = ['store', 'closing_date']

@@ -1,0 +1,240 @@
+{% extends 'base.html' %}
+
+{% block title %}Daily Closing Report | VyaparSetu{% endblock %}
+
+{% block extra_css %}
+<style>
+    @media print {
+        .navbar, .no-print, form, .btn { display: none !important; }
+        body { background: #fff !important; }
+        .card-custom { box-shadow: none !important; border: 1px solid #cbd5e1 !important; }
+    }
+</style>
+{% endblock %}
+
+{% block content %}
+<div class="row g-3">
+    <!-- Top Header & Actions -->
+    <div class="col-12 d-flex justify-content-between align-items-end flex-wrap gap-2">
+        <div>
+            <h3 class="fw-bold mb-0">
+                <i class="bi bi-calendar2-check-fill text-primary me-2"></i><span data-i18n="closing_title">Daily Closing Report (Close Day)</span>
+                {% if existing_report and existing_report.is_locked %}
+                    <span class="badge bg-success ms-2 fs-6"><i class="bi bi-lock-fill me-1"></i>CLOSED &amp; LOCKED</span>
+                {% else %}
+                    <span class="badge bg-warning text-dark ms-2 fs-6">OPEN</span>
+                {% endif %}
+            </h3>
+            <p class="text-muted small mb-0" data-i18n="closing_subtitle">Review sales, cash reconciliation, top products, lock the day, print, or share on WhatsApp.</p>
+        </div>
+
+        <div class="d-flex gap-2 flex-wrap align-items-end no-print">
+            <form method="GET" action="{% url 'daily_closing' %}" class="d-flex gap-2 align-items-end">
+                <div>
+                    <label class="form-label small fw-bold mb-1">Closing Date</label>
+                    <input type="date" name="date" class="form-control form-control-sm" value="{{ target_date }}" onchange="this.form.submit()">
+                </div>
+            </form>
+            <a href="{% url 'closing_history' %}" class="btn btn-outline-secondary btn-sm fw-bold">
+                <i class="bi bi-clock-history me-1"></i><span data-i18n="closing_history_btn">Closing History</span>
+            </a>
+            <button type="button" class="btn btn-outline-dark btn-sm fw-bold" onclick="window.print()">
+                <i class="bi bi-printer me-1"></i>Print
+            </button>
+            <a href="{% url 'closing_export_pdf' %}?date={{ target_date }}" class="btn btn-danger btn-sm fw-bold">
+                <i class="bi bi-file-earmark-pdf me-1"></i>PDF
+            </a>
+            <a href="{{ whatsapp_url }}" target="_blank" class="btn btn-success btn-sm fw-bold">
+                <i class="bi bi-whatsapp me-1"></i>WhatsApp Share
+            </a>
+        </div>
+    </div>
+
+    <!-- Summary Metrics Row -->
+    <div class="col-6 col-md-3">
+        <div class="card card-custom p-3 border-start border-4 border-primary">
+            <span class="text-muted small fw-bold text-uppercase">Total Sales</span>
+            <h3 class="fw-bold text-primary mb-0">₹{{ data.total_sales|floatformat:2 }}</h3>
+            <small class="text-muted">{{ data.bills_count }} bills</small>
+        </div>
+    </div>
+    <div class="col-6 col-md-3">
+        <div class="card card-custom p-3 border-start border-4 border-success">
+            <span class="text-muted small fw-bold text-uppercase">Net Cash in Hand</span>
+            <h3 class="fw-bold text-success mb-0" id="expected-cash-display">₹{{ data.expected_cash_in_hand|floatformat:2 }}</h3>
+            <small class="text-muted">Cash Sales + Cash Khata - Cash Exp</small>
+        </div>
+    </div>
+    <div class="col-6 col-md-3">
+        <div class="card card-custom p-3 border-start border-4 border-info">
+            <span class="text-muted small fw-bold text-uppercase">Khata Collected</span>
+            <h3 class="fw-bold text-info mb-0">₹{{ data.khata_collected|floatformat:2 }}</h3>
+            <small class="text-muted">Cash part: ₹{{ data.cash_khata_collected|floatformat:2 }}</small>
+        </div>
+    </div>
+    <div class="col-6 col-md-3">
+        <div class="card card-custom p-3 border-start border-4 border-danger">
+            <span class="text-muted small fw-bold text-uppercase">Day Expenses</span>
+            <h3 class="fw-bold text-danger mb-0">₹{{ data.total_expenses|floatformat:2 }}</h3>
+            <small class="text-muted">Cash paid: ₹{{ data.cash_expenses|floatformat:2 }}</small>
+        </div>
+    </div>
+
+    <!-- Payment Breakdown + Cash Reconciliation -->
+    <div class="col-lg-6">
+        <div class="card card-custom p-3 h-100">
+            <h5 class="fw-bold mb-3"><i class="bi bi-pie-chart-fill text-primary me-2"></i>Payment Mode Breakdown</h5>
+            <table class="table table-sm mb-0">
+                <tbody>
+                    <tr><td>Cash Sales</td><td class="text-end fw-bold">₹{{ data.cash_sales|floatformat:2 }}</td></tr>
+                    <tr><td>UPI / QR Sales</td><td class="text-end fw-bold">₹{{ data.upi_sales|floatformat:2 }}</td></tr>
+                    <tr><td>Card Sales</td><td class="text-end fw-bold">₹{{ data.card_sales|floatformat:2 }}</td></tr>
+                    <tr><td>Khata (Udhaari) Sales</td><td class="text-end fw-bold text-warning">₹{{ data.khata_sales|floatformat:2 }}</td></tr>
+                    <tr class="table-light fw-bold"><td>Total Day Revenue</td><td class="text-end text-primary">₹{{ data.total_sales|floatformat:2 }}</td></tr>
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    <div class="col-lg-6">
+        <div class="card card-custom p-3 h-100">
+            <h5 class="fw-bold mb-3"><i class="bi bi-cash-coin text-success me-2"></i>Cash Drawer Reconciliation</h5>
+            <div class="row g-2 mb-2">
+                <div class="col-6">
+                    <label class="form-label small fw-bold">Expected Cash in Hand (₹)</label>
+                    <input type="text" class="form-control fw-bold" value="₹{{ data.expected_cash_in_hand|floatformat:2 }}" readonly>
+                </div>
+                <div class="col-6">
+                    <label class="form-label small fw-bold">Actual Cash Counted (₹) *</label>
+                    <input type="number" id="closing-actual-cash" class="form-control fw-bold border-success" step="0.01"
+                        value="{% if existing_report %}{{ existing_report.actual_cash_counted|floatformat:2 }}{% else %}{{ data.expected_cash_in_hand|floatformat:2 }}{% endif %}"
+                        oninput="updateCashDiff()">
+                </div>
+            </div>
+
+            <div class="alert py-2 mb-2" id="cash-diff-alert">
+                Difference (Short / Excess): <strong id="cash-diff-value">₹0.00</strong>
+            </div>
+
+            <div class="mb-2">
+                <label class="form-label small fw-bold">Closing Notes (Optional)</label>
+                <input type="text" id="closing-notes" class="form-control form-control-sm" value="{{ existing_report.notes|default:'' }}" placeholder="e.g. Verified cash drawer & UPI settlement">
+            </div>
+
+            {% if existing_report and existing_report.is_locked %}
+            <div class="mb-2 no-print">
+                <label class="form-label small fw-bold text-danger">Owner Password (Required to update a locked day)</label>
+                <input type="password" id="closing-owner-password" class="form-control form-control-sm" placeholder="Enter owner password to re-close">
+            </div>
+            {% endif %}
+
+            <button type="button" class="btn btn-success w-100 fw-bold no-print" id="btn-close-day" onclick="submitCloseDay()">
+                <i class="bi bi-lock-fill me-1"></i>
+                {% if existing_report and existing_report.is_locked %}Update &amp; Keep Day Locked{% else %}Close &amp; Lock Day{% endif %}
+            </button>
+        </div>
+    </div>
+
+    <!-- Top 5 Selling Products & Low Stock Items -->
+    <div class="col-lg-6">
+        <div class="card card-custom p-3 h-100">
+            <h5 class="fw-bold mb-3"><i class="bi bi-trophy-fill text-warning me-2"></i>Top 5 Selling Products ({{ target_date }})</h5>
+            <table class="table table-sm align-middle mb-0">
+                <thead class="table-light">
+                    <tr><th>Product</th><th class="text-center">Qty</th><th class="text-end">Revenue (₹)</th></tr>
+                </thead>
+                <tbody>
+                    {% for p in data.top_products %}
+                    <tr>
+                        <td class="fw-semibold">{{ p.name }} <small class="text-muted">({{ p.sku }})</small></td>
+                        <td class="text-center fw-bold">{{ p.qty }}</td>
+                        <td class="text-end fw-bold text-success">₹{{ p.revenue|floatformat:2 }}</td>
+                    </tr>
+                    {% empty %}
+                    <tr><td colspan="3" class="text-center text-muted py-3">No items sold on this date.</td></tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+
+    <div class="col-lg-6">
+        <div class="card card-custom p-3 h-100">
+            <h5 class="fw-bold mb-3"><i class="bi bi-exclamation-triangle-fill text-danger me-2"></i>Low-Stock Alerts</h5>
+            <table class="table table-sm align-middle mb-0">
+                <thead class="table-light">
+                    <tr><th>Product</th><th>Stock</th><th>Min Alert</th></tr>
+                </thead>
+                <tbody>
+                    {% for p in data.low_stock_items %}
+                    <tr>
+                        <td class="fw-semibold">{{ p.name }} <small class="text-muted">({{ p.sku }})</small></td>
+                        <td><span class="badge bg-danger">{{ p.stock }} {{ p.unit }}</span></td>
+                        <td class="small">{{ p.min_alert }}</td>
+                    </tr>
+                    {% empty %}
+                    <tr><td colspan="3" class="text-center text-success py-3">All products have healthy stock!</td></tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+    const expectedCash = parseFloat("{{ data.expected_cash_in_hand|floatformat:2 }}") || 0;
+
+    function updateCashDiff() {
+        const actual = parseFloat(document.getElementById('closing-actual-cash').value || 0);
+        const diff = actual - expectedCash;
+        const alertEl = document.getElementById('cash-diff-alert');
+        const valEl = document.getElementById('cash-diff-value');
+
+        if (Math.abs(diff) < 0.01) {
+            alertEl.className = 'alert alert-success py-2 mb-2';
+            valEl.innerText = '₹0.00 (Matched)';
+        } else if (diff < 0) {
+            alertEl.className = 'alert alert-danger py-2 mb-2';
+            valEl.innerText = `-₹${Math.abs(diff).toFixed(2)} (Short)`;
+        } else {
+            alertEl.className = 'alert alert-info py-2 mb-2';
+            valEl.innerText = `+₹${diff.toFixed(2)} (Excess)`;
+        }
+    }
+
+    document.addEventListener('DOMContentLoaded', updateCashDiff);
+
+    async function submitCloseDay() {
+        const pwInput = document.getElementById('closing-owner-password');
+        const payload = {
+            closing_date: "{{ target_date }}",
+            actual_cash_counted: document.getElementById('closing-actual-cash').value || '0',
+            notes: document.getElementById('closing-notes').value.trim(),
+            owner_password: pwInput ? pwInput.value : '',
+        };
+
+        const btn = document.getElementById('btn-close-day');
+        btn.disabled = true;
+        try {
+            const res = await fetch('/api/closing/close/', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCookie('csrftoken') },
+                body: JSON.stringify(payload)
+            });
+            const data = await res.json();
+            if (res.ok && data.success) {
+                showToast(data.message, 'success');
+                setTimeout(() => location.reload(), 800);
+            } else {
+                showToast(data.error || 'Failed to close day', 'danger');
+                btn.disabled = false;
+            }
+        } catch (err) {
+            showToast('Network error closing day', 'danger');
+            btn.disabled = false;
+        }
+    }
+</script>
+{% endblock %}

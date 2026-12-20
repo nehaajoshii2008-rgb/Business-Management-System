@@ -118,10 +118,15 @@
                                 {% endif %}
                             </td>
                             <td class="text-end fw-bold fs-6">₹{{ inv.grand_total|floatformat:2 }}</td>
-                            <td class="text-end">
-                                <a href="{% url 'invoice_print' inv.id %}" target="_blank" class="btn btn-sm btn-outline-primary fw-bold">
+                            <td class="text-end text-nowrap">
+                                <a href="{% url 'invoice_print' inv.id %}?reprint=1" target="_blank" class="btn btn-sm btn-outline-primary fw-bold me-1">
                                     <i class="bi bi-printer me-1"></i><span data-i18n="btn_reprint">Reprint</span>
                                 </a>
+                                {% if inv.status != 'CANCELLED' %}
+                                <button type="button" class="btn btn-sm btn-outline-danger fw-bold" onclick="openCancelBillModal({{ inv.id }}, '{{ inv.invoice_number|escapejs }}')">
+                                    <i class="bi bi-x-circle me-1"></i>Cancel
+                                </button>
+                                {% endif %}
                             </td>
                         </tr>
                         {% empty %}
@@ -159,4 +164,74 @@
         </div>
     </div>
 </div>
+
+<!-- Cancel / Refund Bill Modal (with Locked-Day Owner Override Support) -->
+<div class="modal fade" id="cancelBillModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-dialog-centered">
+        <div class="modal-content p-4">
+            <h5 class="fw-bold text-danger mb-2"><i class="bi bi-x-octagon-fill me-2"></i>Cancel / Refund Bill</h5>
+            <p class="text-muted small mb-3">Cancel bill <strong id="cancel-bill-no"></strong> and restore stock quantities.</p>
+            <input type="hidden" id="cancel-bill-id">
+            <div class="mb-2">
+                <label class="form-label small fw-bold">Reason *</label>
+                <input type="text" id="cancel-bill-reason" class="form-control" placeholder="e.g. Customer returned item">
+            </div>
+            <div class="mb-3 d-none" id="cancel-bill-owner-wrap">
+                <label class="form-label small fw-bold text-danger">Day is Locked — Enter Owner Password *</label>
+                <input type="password" id="cancel-bill-owner-pw" class="form-control" placeholder="Owner password required">
+            </div>
+            <div class="d-flex gap-2">
+                <button type="button" class="btn btn-secondary w-50" data-bs-dismiss="modal" data-i18n="btn_cancel">Cancel</button>
+                <button type="button" class="btn btn-danger w-50 fw-bold" id="btn-confirm-cancel-bill" onclick="submitCancelBill()">Confirm Cancel</button>
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script>
+    function openCancelBillModal(billId, billNo) {
+        document.getElementById('cancel-bill-id').value = billId;
+        document.getElementById('cancel-bill-no').innerText = billNo;
+        document.getElementById('cancel-bill-reason').value = '';
+        document.getElementById('cancel-bill-owner-pw').value = '';
+        document.getElementById('cancel-bill-owner-wrap').classList.add('d-none');
+        new bootstrap.Modal(document.getElementById('cancelBillModal')).show();
+    }
+
+    async function submitCancelBill() {
+        const billId = document.getElementById('cancel-bill-id').value;
+        const reason = document.getElementById('cancel-bill-reason').value.trim();
+        const ownerPassword = document.getElementById('cancel-bill-owner-pw').value;
+        if (!reason) {
+            showToast('Please enter a cancellation reason.', 'warning');
+            return;
+        }
+
+        const btn = document.getElementById('btn-confirm-cancel-bill');
+        btn.disabled = true;
+        try {
+            const res = await fetch(`/api/bills/${billId}/cancel/`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCookie('csrftoken') },
+                body: JSON.stringify({ reason: reason, owner_password: ownerPassword })
+            });
+            const data = await res.json();
+            if (res.ok && data.success) {
+                showToast(data.message, 'success');
+                setTimeout(() => location.reload(), 700);
+            } else {
+                if (data.requires_owner_password) {
+                    document.getElementById('cancel-bill-owner-wrap').classList.remove('d-none');
+                }
+                showToast(data.error || 'Could not cancel bill', 'danger');
+                btn.disabled = false;
+            }
+        } catch (err) {
+            showToast('Network error cancelling bill', 'danger');
+            btn.disabled = false;
+        }
+    }
+</script>
 {% endblock %}

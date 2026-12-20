@@ -41,6 +41,9 @@
                     </span>
                     <input type="text" id="product-search-input" class="form-control form-control-lg fs-5" 
                            placeholder="Scan Barcode or Search Product by Name (Press F2 to focus)..." data-i18n-placeholder="pos_search_placeholder" autocomplete="off" autofocus>
+                    <button class="btn btn-outline-success fw-bold" type="button" onclick="openPosCameraScanner()" title="Scan Barcode with Camera">
+                        <i class="bi bi-camera-video-fill me-1"></i>Scan Camera
+                    </button>
                     <button class="btn btn-outline-secondary" type="button" onclick="clearSearch()">
                         <i class="bi bi-x-lg"></i>
                     </button>
@@ -232,8 +235,8 @@
 
                 <div id="upi-manual-actions" class="d-flex gap-2">
                     <button type="button" class="btn btn-secondary w-50 fw-bold" data-bs-dismiss="modal">Cancel</button>
-                    <button type="button" class="btn btn-outline-warning text-dark w-50 fw-bold" id="btn-upi-payment-done" onclick="toggleOwnerManualBox()">
-                        <i class="bi bi-shield-lock me-1"></i>Manual Fallback (Owner)
+                    <button type="button" class="btn btn-success w-50 fw-bold" id="btn-upi-payment-done" onclick="toggleOwnerManualBox()">
+                        <i class="bi bi-check-circle me-1"></i>Payment Done (Owner)
                     </button>
                 </div>
 
@@ -514,6 +517,34 @@
         searchInput.value = '';
         searchResultsDropdown.innerHTML = '';
         searchResultsDropdown.classList.add('d-none');
+    }
+
+    function openPosCameraScanner() {
+        if (typeof window.openCameraBarcodeScanner !== 'function') {
+            showToast('Camera scanner script still loading, please retry.', 'warning');
+            return;
+        }
+        window.openCameraBarcodeScanner(async (scannedCode) => {
+            searchInput.value = scannedCode;
+            try {
+                const res = await fetch(`/api/products/search/?q=${encodeURIComponent(scannedCode)}`);
+                const data = await res.json();
+                const prods = data.products || [];
+                const exact = prods.find(p => String(p.sku || '').toLowerCase() === scannedCode.toLowerCase());
+                if (exact) {
+                    addToCart(exact);
+                    showToast(`Scanned & added: ${exact.name}`, 'success');
+                } else if (prods.length === 1) {
+                    addToCart(prods[0]);
+                    showToast(`Scanned & added: ${prods[0].name}`, 'success');
+                } else {
+                    renderSearchResults(prods);
+                    showToast(prods.length ? `Multiple matches for "${scannedCode}"` : `No product found for barcode "${scannedCode}"`, prods.length ? 'info' : 'warning');
+                }
+            } catch (err) {
+                showToast('Error searching scanned barcode', 'danger');
+            }
+        });
     }
 
     // 3. Cart Management Operations
@@ -872,7 +903,7 @@
         document.getElementById('manual-override-reason').value = '';
         const btnDone = document.getElementById('btn-upi-payment-done');
         btnDone.disabled = false;
-        btnDone.innerHTML = '<i class="bi bi-shield-lock me-1"></i>Manual Fallback (Owner)';
+        btnDone.innerHTML = '<i class="bi bi-check-circle me-1"></i>Payment Done (Owner)';
     }
 
     async function showUpiQrModal() {
@@ -1030,7 +1061,7 @@
         if (!result || !result.success) {
             upiConfirmInFlight = false;
             btnDone.disabled = false;
-            btnDone.innerHTML = '<i class="bi bi-shield-lock me-1"></i>Manual Fallback (Owner)';
+            btnDone.innerHTML = '<i class="bi bi-check-circle me-1"></i>Payment Done (Owner)';
             return;
         }
 

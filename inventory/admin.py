@@ -1,7 +1,8 @@
 from django.contrib import admin
 from .models import (
     StoreProfile, Category, Product, Batch, Customer,
-    Invoice, InvoiceItem, KhataLedger, KycVerificationAttempt, ManualPaymentAuditLog
+    Invoice, InvoiceItem, KhataLedger, KycVerificationAttempt, ManualPaymentAuditLog,
+    Expense, ActivityLog, DailyClosingReport
 )
 
 
@@ -77,3 +78,35 @@ class ManualPaymentAuditLogAdmin(admin.ModelAdmin):
     list_display = ('store', 'amount', 'authorized_by', 'reason', 'ip_address', 'created_at')
     list_filter = ('created_at',)
     search_fields = ('client_invoice_id', 'reason', 'authorized_by__username')
+
+
+@admin.register(Expense)
+class ExpenseAdmin(admin.ModelAdmin):
+    list_display = ('store', 'date', 'category', 'amount', 'payment_mode', 'is_recurring', 'created_by')
+    list_filter = ('category', 'payment_mode', 'is_recurring', 'date')
+    search_fields = ('note', 'store__name')
+
+
+@admin.register(ActivityLog)
+class ActivityLogAdmin(admin.ModelAdmin):
+    """Read-only admin view so audit logs cannot be modified or deleted."""
+    list_display = ('timestamp', 'store', 'username_snapshot', 'action', 'entity_type', 'entity_id', 'ip_address')
+    list_filter = ('action', 'entity_type', 'timestamp')
+    search_fields = ('username_snapshot', 'entity_type', 'entity_id', 'old_value', 'new_value')
+    readonly_fields = ('store', 'user', 'username_snapshot', 'action', 'entity_type', 'entity_id', 'old_value', 'new_value', 'ip_address', 'timestamp')
+
+    def has_add_permission(self, request):
+        return False
+
+    def has_change_permission(self, request, obj=None):
+        return False
+
+    def has_delete_permission(self, request, obj=None):
+        return False
+
+
+@admin.register(DailyClosingReport)
+class DailyClosingReportAdmin(admin.ModelAdmin):
+    list_display = ('store', 'closing_date', 'total_sales', 'bills_count', 'expected_cash_in_hand', 'actual_cash_counted', 'cash_difference', 'is_locked')
+    list_filter = ('is_locked', 'closing_date')
+    search_fields = ('store__name', 'notes')

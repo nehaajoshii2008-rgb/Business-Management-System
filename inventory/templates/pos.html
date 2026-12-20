@@ -458,7 +458,40 @@
         }
     });
 
-    // 2. High-Speed Live Product Search
+    // Preload active store SKUs in RAM for 0ms instant barcode/camera lookup
+    const posSkuIndex = new Map();
+    const posAllProducts = [];
+
+    async function preloadPosCatalog() {
+        try {
+            const res = await fetch('/api/products/search/?preload=1');
+            if (!res.ok) return;
+            const data = await res.json();
+            posSkuIndex.clear();
+            posAllProducts.length = 0;
+            (data.products || []).forEach(p => {
+                posAllProducts.push(p);
+                if (p.sku) posSkuIndex.set(String(p.sku).trim().toLowerCase(), p);
+            });
+        } catch (e) {}
+    }
+    document.addEventListener('DOMContentLoaded', preloadPosCatalog);
+
+    // 2. High-Speed Live Product Search & Instant Barcode Gun Enter Key
+    searchInput.addEventListener('keydown', function (e) {
+        if (e.key === 'Enter') {
+            const code = this.value.trim();
+            if (!code) return;
+            const cached = posSkuIndex.get(code.toLowerCase());
+            if (cached) {
+                e.preventDefault();
+                addToCart(cached);
+                showToast(`Scanned: ${cached.name}`, 'success');
+                clearSearch();
+            }
+        }
+    });
+
     searchInput.addEventListener('input', function () {
         clearTimeout(searchDebounceTimer);
         const query = this.value.trim();
@@ -468,6 +501,23 @@
             return;
         }
 
+        // Instant local filter if catalog is cached in memory
+        if (posAllProducts.length > 0) {
+            const qLower = query.toLowerCase();
+            const exact = posSkuIndex.get(qLower);
+            if (exact) {
+                renderSearchResults([exact]);
+                return;
+            }
+            const localMatches = posAllProducts.filter(
+                p => String(p.name || '').toLowerCase().includes(qLower) || String(p.sku || '').toLowerCase().includes(qLower)
+            ).slice(0, 20);
+            if (localMatches.length > 0) {
+                renderSearchResults(localMatches);
+                return;
+            }
+        }
+
         searchDebounceTimer = setTimeout(() => {
             fetch(`/api/products/search/?q=${encodeURIComponent(query)}`)
                 .then(res => res.json())
@@ -475,7 +525,7 @@
                     renderSearchResults(data.products || []);
                 })
                 .catch(err => console.error('Product search error:', err));
-        }, 150);
+        }, 120);
     });
 
     function renderSearchResults(products) {
@@ -525,6 +575,14 @@
             return;
         }
         window.openCameraBarcodeScanner(async (scannedCode) => {
+            // Instant 0ms lookup from preloaded RAM index first
+            const cached = posSkuIndex.get(scannedCode.toLowerCase());
+            if (cached) {
+                addToCart(cached);
+                showToast(`Scanned & added: ${cached.name}`, 'success');
+                return;
+            }
+
             searchInput.value = scannedCode;
             try {
                 const res = await fetch(`/api/products/search/?q=${encodeURIComponent(scannedCode)}`);
@@ -532,6 +590,7 @@
                 const prods = data.products || [];
                 const exact = prods.find(p => String(p.sku || '').toLowerCase() === scannedCode.toLowerCase());
                 if (exact) {
+                    posSkuIndex.set(String(exact.sku).trim().toLowerCase(), exact);
                     addToCart(exact);
                     showToast(`Scanned & added: ${exact.name}`, 'success');
                 } else if (prods.length === 1) {
@@ -544,7 +603,7 @@
             } catch (err) {
                 showToast('Error searching scanned barcode', 'danger');
             }
-        });
+        }, { allowContinuous: true });
     }
 
     // 3. Cart Management Operations

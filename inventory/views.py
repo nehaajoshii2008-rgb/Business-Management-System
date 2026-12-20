@@ -894,15 +894,20 @@ def pos_view(request):
 def api_product_search(request):
     """
     High-Speed Product & Barcode Search API.
+    Supports ?preload=1 to warm the POS client-side barcode cache on page load.
     """
     store = get_user_store(request)
     query = request.GET.get('q', '').strip()
-    if not query:
-        return JsonResponse({'products': []})
+    preload = request.GET.get('preload') == '1'
 
-    products_qs = Product.objects.filter(store=store, is_active=True).filter(
-        Q(sku__iexact=query) | Q(name__icontains=query)
-    ).prefetch_related('batches')[:20]
+    if preload:
+        products_qs = Product.objects.filter(store=store, is_active=True).prefetch_related('batches')[:500]
+    elif not query:
+        return JsonResponse({'products': []})
+    else:
+        products_qs = Product.objects.filter(store=store, is_active=True).filter(
+            Q(sku__iexact=query) | Q(name__icontains=query)
+        ).prefetch_related('batches')[:20]
 
     results = []
     for prod in products_qs:

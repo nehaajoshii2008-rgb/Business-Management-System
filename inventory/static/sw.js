@@ -1,4 +1,4 @@
-const CACHE_NAME = 'vyaparsetu-pwa-v1';
+const CACHE_NAME = 'vyaparsetu-pwa-v2';
 const ASSETS_TO_CACHE = [
   '/',
   '/static/images/bms_icon.svg',
@@ -7,6 +7,7 @@ const ASSETS_TO_CACHE = [
   '/static/js/i18n.js',
   '/static/js/ai_tutorial.js',
   '/static/js/offline_sync.js',
+  '/static/js/camera_scanner.js',
   'https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css',
   'https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.1/font/bootstrap-icons.css',
   'https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/js/bootstrap.bundle.min.js'

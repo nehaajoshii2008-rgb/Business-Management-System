@@ -16,7 +16,9 @@
     let lastHitCode = '';
     let lastHitAt = 0;
 
+    // Load bundled local vendor scanner first so scanning works 100% offline
     const CDN_URLS = [
+        '/static/vendor/html5-qrcode.min.js',
         'https://cdn.jsdelivr.net/npm/html5-qrcode@2.3.8/html5-qrcode.min.js',
         'https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js',
     ];

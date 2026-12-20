@@ -1,7 +1,15 @@
 @echo off
-title ISBMS Business Management System Software
+title VyaparSetu Offline Software
+cd /d "%~dp0"
 echo ==================================================
-echo   Launching ISBMS Business Management System...
+echo   Launching VyaparSetu (Offline Local Mode)...
 echo ==================================================
-py main_desktop.py
+
+if exist "%~dp0.venv\Scripts\python.exe" (
+    "%~dp0.venv\Scripts\python.exe" main_desktop.py
+) else if exist "%LOCALAPPDATA%\Programs\Python311\python.exe" (
+    "%LOCALAPPDATA%\Programs\Python311\python.exe" main_desktop.py
+) else (
+    python main_desktop.py
+)
 pause

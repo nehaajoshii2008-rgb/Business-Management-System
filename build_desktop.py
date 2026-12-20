@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """
-ISBMS Desktop Software PyInstaller Build Automator
-Compiles Django project, SQLite DB, templates, static assets into ISBMS_Business_Management_System.exe
+VyaparSetu Desktop Software PyInstaller Build Automator
+Compiles Django project, SQLite DB, templates, static assets into VyaparSetu.exe
 """
 import os
 import sys
@@ -10,7 +10,7 @@ import shutil
 
 def build_exe():
     print("==================================================")
-    print("  Building ISBMS Business Management System .exe  ")
+    print("  Building VyaparSetu .exe  ")
     print("==================================================")
 
     base_dir = os.path.dirname(os.path.abspath(__file__))
@@ -20,12 +20,14 @@ def build_exe():
     add_data = [
         f"{os.path.join(base_dir, 'inventory', 'templates')}{os.pathsep}inventory/templates",
         f"{os.path.join(base_dir, 'inventory', 'static')}{os.pathsep}inventory/static",
+        f"{os.path.join(base_dir, 'inventory', 'migrations')}{os.pathsep}inventory/migrations",
+        f"{os.path.join(base_dir, 'inventory', 'services')}{os.pathsep}inventory/services",
         f"{os.path.join(base_dir, 'db.sqlite3')}{os.pathsep}."
     ]
 
     pyinstaller_cmd = [
         sys.executable, "-m", "PyInstaller",
-        "--name=ISBMS_Business_Management_System",
+        "--name=VyaparSetu",
         "--noconfirm",
         "--onedir",
         "--windowed",
@@ -49,6 +51,20 @@ def build_exe():
         "django.contrib.staticfiles",
         "inventory",
         "inventory.apps",
+        "inventory.services",
+        "inventory.services.kyc",
+        "inventory.services.audit",
+        "cryptography",
+        "cryptography.fernet",
+        "reportlab",
+        "reportlab.platypus",
+        "reportlab.graphics.barcode.code128",
+        "openpyxl",
+        "qrcode",
+        "PIL",
+        "paytmchecksum",
+        "dj_database_url",
+        "whitenoise",
         "isbms",
         "isbms.urls",
         "isbms.wsgi",
@@ -68,7 +84,7 @@ def build_exe():
     if res.returncode == 0:
         print("\n==================================================")
         print(" SUCCESS! Software Built Executable Located At:")
-        print(f" {os.path.join(base_dir, 'dist', 'ISBMS_Business_Management_System', 'ISBMS_Business_Management_System.exe')}")
+        print(f" {os.path.join(base_dir, 'dist', 'VyaparSetu', 'VyaparSetu.exe')}")
         print("==================================================\n")
     else:
         print("\n[Build Error] PyInstaller compilation failed.")

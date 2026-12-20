@@ -1,23 +1,27 @@
-const CACHE_NAME = 'vyaparsetu-pwa-v2';
+const CACHE_NAME = 'vyaparsetu-pwa-v3';
 const ASSETS_TO_CACHE = [
   '/',
+  '/pos/',
+  '/static/vendor/bootstrap.min.css',
+  '/static/vendor/bootstrap.bundle.min.js',
+  '/static/vendor/bootstrap-icons.css',
+  '/static/vendor/fonts/bootstrap-icons.woff2',
+  '/static/vendor/html5-qrcode.min.js',
   '/static/images/bms_icon.svg',
   '/static/images/bms_logo.svg',
   '/static/images/bms_logo.png',
   '/static/js/i18n.js',
   '/static/js/ai_tutorial.js',
   '/static/js/offline_sync.js',
-  '/static/js/camera_scanner.js',
-  'https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/css/bootstrap.min.css',
-  'https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.1/font/bootstrap-icons.css',
-  'https://cdn.jsdelivr.net/npm/bootstrap@5.3.2/dist/js/bootstrap.bundle.min.js'
+  '/static/js/camera_scanner.js'
 ];
 
 self.addEventListener('install', (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME).then((cache) => {
-      console.log('[VyaparSetu ServiceWorker] Pre-caching static app shell');
-      return cache.addAll(ASSETS_TO_CACHE).catch(err => console.warn('Cache add warning:', err));
+      return Promise.allSettled(
+        ASSETS_TO_CACHE.map((url) => cache.add(url).catch(() => null))
+      );
     })
   );
   self.skipWaiting();
@@ -29,7 +33,6 @@ self.addEventListener('activate', (event) => {
       return Promise.all(
         keyList.map((key) => {
           if (key !== CACHE_NAME) {
-            console.log('[VyaparSetu ServiceWorker] Removing old cache:', key);
             return caches.delete(key);
           }
         })
@@ -40,31 +43,34 @@ self.addEventListener('activate', (event) => {
 });
 
 self.addEventListener('fetch', (event) => {
-  // Network first strategy with offline fallback
-  if (event.request.method === 'GET') {
-    event.respondWith(
-      fetch(event.request)
-        .then((response) => {
-          // Cache copy of response if successful
-          if (response.status === 200 && event.request.url.startsWith('http')) {
-            const responseClone = response.clone();
-            caches.open(CACHE_NAME).then((cache) => {
-              cache.put(event.request, responseClone);
-            });
-          }
-          return response;
-        })
-        .catch(() => {
-          // If offline, return from cache
-          return caches.match(event.request).then((cachedResponse) => {
-            if (cachedResponse) {
-              return cachedResponse;
-            }
-            if (event.request.headers.get('accept').includes('text/html')) {
-              return caches.match('/');
-            }
+  if (event.request.method !== 'GET') return;
+
+  const url = new URL(event.request.url);
+  if (url.origin !== self.location.origin) return;
+
+  event.respondWith(
+    fetch(event.request)
+      .then((response) => {
+        if (response && response.status === 200) {
+          const responseClone = response.clone();
+          caches.open(CACHE_NAME).then((cache) => {
+            cache.put(event.request, responseClone);
           });
-        })
-    );
-  }
+        }
+        return response;
+      })
+      .catch(() => {
+        return caches.match(event.request).then((cachedResponse) => {
+          if (cachedResponse) return cachedResponse;
+          const accept = event.request.headers.get('accept') || '';
+          if (accept.includes('text/html')) {
+            return caches.match('/pos/') || caches.match('/');
+          }
+          return new Response(JSON.stringify({ offline: true, error: 'Offline' }), {
+            status: 503,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        });
+      })
+  );
 });

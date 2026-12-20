@@ -458,21 +458,43 @@
         }
     });
 
-    // Preload active store SKUs in RAM for 0ms instant barcode/camera lookup
+    // Preload active store SKUs in RAM + localStorage for 0ms lookup & 100% offline billing
     const posSkuIndex = new Map();
     const posAllProducts = [];
+    const OFFLINE_CATALOG_KEY = 'vs_pos_catalog_v1';
+
+    function indexPosCatalog(list) {
+        posSkuIndex.clear();
+        posAllProducts.length = 0;
+        (list || []).forEach(p => {
+            posAllProducts.push(p);
+            if (p.sku) posSkuIndex.set(String(p.sku).trim().toLowerCase(), p);
+        });
+    }
+
+    function saveCatalogSnapshot() {
+        try {
+            localStorage.setItem(OFFLINE_CATALOG_KEY, JSON.stringify(posAllProducts));
+        } catch (e) {}
+    }
 
     async function preloadPosCatalog() {
+        // 1. Immediately load last saved catalog from localStorage (works offline in 0ms)
+        try {
+            const cachedRaw = localStorage.getItem(OFFLINE_CATALOG_KEY);
+            if (cachedRaw) {
+                indexPosCatalog(JSON.parse(cachedRaw));
+            }
+        } catch (e) {}
+
+        // 2. Refresh from server when online
+        if (!navigator.onLine) return;
         try {
             const res = await fetch('/api/products/search/?preload=1');
             if (!res.ok) return;
             const data = await res.json();
-            posSkuIndex.clear();
-            posAllProducts.length = 0;
-            (data.products || []).forEach(p => {
-                posAllProducts.push(p);
-                if (p.sku) posSkuIndex.set(String(p.sku).trim().toLowerCase(), p);
-            });
+            indexPosCatalog(data.products || []);
+            saveCatalogSnapshot();
         } catch (e) {}
     }
     document.addEventListener('DOMContentLoaded', preloadPosCatalog);
@@ -1225,6 +1247,9 @@
         btnCheckout.innerHTML = '<span class="spinner-border spinner-border-sm me-2"></span>PROCESSING...';
 
         try {
+            if (!navigator.onLine) {
+                throw new Error('Browser is offline');
+            }
             const response = await fetch('/api/pos/checkout/', {
                 method: 'POST',
                 headers: {
@@ -1277,6 +1302,15 @@
                 payment_mode: paymentModeSnapshot,
                 offline: true
             };
+            // Keep local offline catalog stock accurate after offline sale
+            cartSnapshot.forEach(sold => {
+                const match = posAllProducts.find(p => p.id === sold.product_id);
+                if (match && typeof match.total_stock === 'number') {
+                    match.total_stock = Math.max(0, match.total_stock - sold.quantity);
+                }
+            });
+            saveCatalogSnapshot();
+
             showToast('Network Offline / Cloud Sleeping. Bill saved locally and queued for auto-sync!', 'warning');
             if (!options.skipAutoPrint) {
                 triggerThermalPrint(offlineInvNo, totals, cartSnapshot, custNameSnapshot, paymentModeSnapshot);

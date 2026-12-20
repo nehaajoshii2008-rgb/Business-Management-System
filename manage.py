@@ -5,6 +5,12 @@ import sys
 
 def main():
     """Run administrative tasks."""
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    if base_dir not in sys.path:
+        sys.path.insert(0, base_dir)
+    local_site = os.path.join(base_dir, '.venv', 'Lib', 'site-packages')
+    if os.path.isdir(local_site) and local_site not in sys.path:
+        sys.path.insert(0, local_site)
     os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'isbms.settings')
     try:
         from django.core.management import execute_from_command_line

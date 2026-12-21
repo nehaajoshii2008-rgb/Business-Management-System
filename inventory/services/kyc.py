@@ -197,8 +197,81 @@ def mask_aadhaar_last4(last4):
 
 
 def get_kyc_provider():
-    """Return active KYC provider name (defaults to 'sandbox' for safe testing)."""
-    return os.environ.get("KYC_PROVIDER", "sandbox").strip().lower() or "sandbox"
+    """Return active KYC provider name (auto-selects email_otp when HTTPS email keys exist)."""
+    explicit = os.environ.get("KYC_PROVIDER", "").strip().lower()
+    if explicit and explicit != "sandbox":
+        return explicit
+    if os.environ.get("BREVO_API_KEY", "").strip() or os.environ.get("RESEND_API_KEY", "").strip():
+        return "email_otp"
+    return explicit or "sandbox"
+
+
+def _dispatch_real_email(email_clean, otp_code, last4):
+    """
+    Send real 6-digit OTP email over HTTPS (Brevo/Resend - works on Render Free Tier)
+    or fall back to Django SMTP (works locally and in pytest outbox).
+    Returns (ok: bool, err_message: str).
+    """
+    subject = "VyaparSetu KYC Verification OTP"
+    body = (
+        f"Your VyaparSetu verification OTP for Aadhaar ending in {last4} is: {otp_code}\n\n"
+        "This code is valid for 5 minutes and allows 3 attempts. Do not share it with anyone."
+    )
+
+    brevo_key = os.environ.get("BREVO_API_KEY", "").strip()
+    if brevo_key:
+        sender_email = (
+            os.environ.get("BREVO_SENDER_EMAIL", "").strip()
+            or os.environ.get("EMAIL_HOST_USER", "").strip()
+            or settings.DEFAULT_FROM_EMAIL
+        )
+        try:
+            _http_json(
+                "https://api.brevo.com/v3/smtp/email",
+                {
+                    "sender": {"name": "VyaparSetu KYC", "email": sender_email},
+                    "to": [{"email": email_clean}],
+                    "subject": subject,
+                    "textContent": body,
+                },
+                headers={"api-key": brevo_key, "accept": "application/json"},
+            )
+            return True, ""
+        except Exception as exc:
+            return False, f"Brevo email OTP failed: {str(exc)}"
+
+    resend_key = os.environ.get("RESEND_API_KEY", "").strip()
+    if resend_key:
+        from_addr = (
+            os.environ.get("RESEND_FROM_EMAIL", "").strip()
+            or "VyaparSetu KYC <onboarding@resend.dev>"
+        )
+        try:
+            _http_json(
+                "https://api.resend.com/emails",
+                {
+                    "from": from_addr,
+                    "to": [email_clean],
+                    "subject": subject,
+                    "text": body,
+                },
+                headers={"Authorization": f"Bearer {resend_key}"},
+            )
+            return True, ""
+        except Exception as exc:
+            return False, f"Resend email OTP failed: {str(exc)}"
+
+    try:
+        send_mail(
+            subject=subject,
+            message=body,
+            from_email=settings.DEFAULT_FROM_EMAIL,
+            recipient_list=[email_clean],
+            fail_silently=False,
+        )
+        return True, ""
+    except Exception as exc:
+        return False, f"Could not send OTP email: {str(exc)}"
 
 
 def _names_roughly_match(submitted_name, registered_name):
@@ -540,24 +613,14 @@ def send_aadhaar_otp(aadhaar_number, recipient_email="", recipient_phone=""):
                     "reason": "Please enter a valid Owner Email address to receive your real verification OTP.",
                 }
 
-            try:
-                send_mail(
-                    subject="VyaparSetu KYC Verification OTP",
-                    message=(
-                        f"Your VyaparSetu verification OTP for Aadhaar ending in {last4} is: {otp_code}\n\n"
-                        "This code is valid for 5 minutes and allows 3 attempts. Do not share it with anyone."
-                    ),
-                    from_email=settings.DEFAULT_FROM_EMAIL,
-                    recipient_list=[email_clean],
-                    fail_silently=False,
-                )
-            except Exception as exc:
+            email_ok, email_err = _dispatch_real_email(email_clean, otp_code, last4)
+            if not email_ok:
                 return {
                     "success": False,
                     "last4": last4,
                     "txn_id": "",
                     "provider": provider,
-                    "reason": f"Could not send OTP email: {str(exc)}",
+                    "reason": email_err,
                 }
 
             return {

@@ -130,7 +130,8 @@ class TestKycValidationAndPrivacy:
         assert decrypt_pan(store.pan_encrypted) == "ABCPK1234F"
         assert store.kyc_consent_given is True
 
-    def test_kyc_otp_rate_limiting(self):
+    def test_kyc_otp_rate_limiting(self, settings):
+        settings.DEBUG = True
         client = Client()
         for idx in range(5):
             r = client.post(
@@ -199,6 +200,55 @@ class TestKycValidationAndPrivacy:
             content_type="application/json",
         )
         assert replay.status_code == 400
+
+    def test_brevo_https_email_otp_and_no_random_otp_in_prod(self, monkeypatch, settings):
+        from unittest.mock import patch
+
+        client = Client()
+
+        # 1. Production (DEBUG=False) in sandbox mode must NOT generate or leak random OTPs
+        settings.DEBUG = False
+        monkeypatch.setenv("KYC_PROVIDER", "sandbox")
+        blocked = client.post(
+            reverse("api_kyc_send_otp"),
+            data=json.dumps({"aadhaar_number": VALID_AADHAAR, "email": "shop@example.com"}),
+            content_type="application/json",
+        )
+        assert blocked.status_code == 400
+        assert "demo_otp_hint" not in blocked.json()
+
+        # 2. Configuring BREVO_API_KEY auto-switches to real email_otp via HTTPS Port 443
+        monkeypatch.setenv("BREVO_API_KEY", "xkeysib-test-123")
+        monkeypatch.setenv("BREVO_SENDER_EMAIL", "sender@example.com")
+        captured = {}
+
+        def fake_brevo_http(url, payload, headers, timeout=12):
+            captured["url"] = url
+            captured["payload"] = payload
+            captured["headers"] = headers
+            return {"messageId": "<brevo-msg-1>"}
+
+        with patch("inventory.services.kyc._http_json", side_effect=fake_brevo_http):
+            res = client.post(
+                reverse("api_kyc_send_otp"),
+                data=json.dumps({"aadhaar_number": VALID_AADHAAR, "email": "owner@shop.in"}),
+                content_type="application/json",
+            )
+            assert res.status_code == 200
+            assert "demo_otp_hint" not in res.json()
+            assert res.json()["provider"] == "email_otp"
+
+        assert captured["url"] == "https://api.brevo.com/v3/smtp/email"
+        assert captured["headers"]["api-key"] == "xkeysib-test-123"
+        m = re.search(r"\b(\d{6})\b", captured["payload"]["textContent"])
+        assert m is not None
+        ok = client.post(
+            reverse("api_kyc_verify_otp"),
+            data=json.dumps({"otp": m.group(1)}),
+            content_type="application/json",
+        )
+        assert ok.status_code == 200
+        assert ok.json()["verified"] is True
 
     def test_real_sms_otp_dispatch_and_verification(self, monkeypatch):
         from unittest.mock import patch

@@ -16,6 +16,7 @@ from datetime import timedelta, date, datetime
 
 from django.shortcuts import render, get_object_or_404, redirect
 from django.http import JsonResponse, HttpResponse
+from django.conf import settings
 from django.urls import reverse
 from django.core.paginator import Paginator
 from django.db import transaction
@@ -355,6 +356,11 @@ def api_kyc_send_otp(request):
     except json.JSONDecodeError:
         return JsonResponse({'error': 'Invalid JSON payload'}, status=400)
 
+    if not settings.DEBUG and get_kyc_provider() == 'sandbox':
+        return JsonResponse({
+            'error': 'Demo random OTP is disabled on live production. Please use "Verify with DigiLocker" above or add BREVO_API_KEY / SMS / UIDAI keys in Render.'
+        }, status=400)
+
     aadhaar_raw = str(data.get('aadhaar_number', '')).strip().replace(' ', '').replace('-', '')
     email = str(data.get('email', '')).strip() or (request.user.email if request.user.is_authenticated else '')
     phone = str(data.get('phone', '')).strip() or (store.phone if store else '')
@@ -402,7 +408,7 @@ def api_kyc_send_otp(request):
         'provider': res['provider'],
         'message': msg,
     }
-    if res['provider'] == 'sandbox' and res.get('demo_otp'):
+    if settings.DEBUG and res['provider'] == 'sandbox' and res.get('demo_otp'):
         resp_payload['demo_otp_hint'] = f"Sandbox Random OTP: {res['demo_otp']}"
     return JsonResponse(resp_payload)
 

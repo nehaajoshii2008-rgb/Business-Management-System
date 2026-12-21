@@ -930,3 +930,37 @@ class TestExpensesActivityLogAndDailyClosing:
         assert find_static("vendor/bootstrap.min.css")
         assert find_static("images/bms_icon.svg")
 
+    def test_bulk_csv_import_uses_batch_queries_and_updates_stock(self):
+        from django.core.files.uploadedfile import SimpleUploadedFile
+        from django.db import connection
+        from django.test.utils import CaptureQueriesContext
+
+        csv_lines = ["Product Name,SKU / Barcode,Category,Unit,Selling Price,Cost Price,Stock Quantity,Batch Number"]
+        for i in range(1, 281):
+            csv_lines.append(f"Attar Item {i},SKU{i:04d},Perfume / Attar,ml,120.00,70.00,100,B1")
+        csv_bytes = "\n".join(csv_lines).encode("utf-8")
+
+        with CaptureQueriesContext(connection) as ctx:
+            resp = self.client.post(
+                reverse("api_import_excel_stock"),
+                {"file": SimpleUploadedFile("joshi_sugandhalay.csv", csv_bytes, content_type="text/csv"), "update_mode": "add"},
+            )
+        assert resp.status_code == 200
+        assert resp.json()["imported_count"] == 280
+        # Batch SQL prevents Render/Supabase 30s timeouts (constant query count vs 1,500+ round-trips)
+        assert len(ctx) <= 25
+        assert Product.objects.filter(store=self.store).count() == 281  # +1 setup product
+        first_p = Product.objects.get(store=self.store, sku="SKU0001")
+        assert first_p.batches.first().cost_price == Decimal("70.00")
+        assert first_p.batches.first().current_stock == 100
+
+        # Re-upload with update_mode=add increases stock cleanly in batch
+        resp2 = self.client.post(
+            reverse("api_import_excel_stock"),
+            {"file": SimpleUploadedFile("joshi_sugandhalay.csv", csv_bytes, content_type="text/csv"), "update_mode": "add"},
+        )
+        assert resp2.status_code == 200
+        assert resp2.json()["updated_count"] == 280
+        first_p.refresh_from_db()
+        assert first_p.batches.first().current_stock == 200
+

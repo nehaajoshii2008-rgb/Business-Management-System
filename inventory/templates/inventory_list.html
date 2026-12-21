@@ -693,12 +693,14 @@
                 body: formData
             });
 
-            const data = await res.json();
+            const rawText = await res.text();
+            let data = {};
+            try { data = JSON.parse(rawText); } catch (e) {}
             if (res.ok && data.success) {
                 showToast(data.message, 'success');
                 setTimeout(() => location.reload(), 900);
             } else {
-                const msg = data.error || 'Failed to import stock file';
+                const msg = data.error || `Upload failed (HTTP ${res.status}). Please retry.`;
                 errBox.innerText = msg;
                 errBox.classList.remove('d-none');
                 showToast(msg, 'danger');

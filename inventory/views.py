@@ -2731,146 +2731,239 @@ def api_import_excel_stock(request):
 
             return '', None
 
+        # Parse all rows in Python memory first so we hit PostgreSQL/Supabase with batch queries
+        # instead of 1,000+ slow per-row network round-trips.
+        parsed_items = []
+        for idx, r in enumerate(data_rows, start=2):
+            if not r or not any(cell is not None and str(cell).strip() != '' for cell in r):
+                continue
+
+            row_items = [(header_raw[i], r[i]) for i in range(min(len(header_raw), len(r)))]
+
+            prod_name_str, _ = find_col_val(
+                row_items,
+                ['productname', 'itemname', 'producttitle', 'itemtitle', 'name', 'product', 'item', 'description', 'title', 'perfume'],
+                exclude_keywords=('code', 'sku', 'barcode', 'category', 'group', 'type', 'price', 'cost', 'unit', 'batch')
+            )
+            sku_str, _ = find_col_val(
+                row_items,
+                ['skubarcode', 'sku', 'barcode', 'productcode', 'itemcode', 'upc', 'ean', 'code', 'hsn'],
+                exclude_keywords=('price', 'cost', 'name', 'stock', 'qty')
+            )
+            cat_str, _ = find_col_val(row_items, ['category', 'categoryname', 'group', 'producttype', 'type'])
+            unit_str, _ = find_col_val(
+                row_items,
+                ['unit', 'uom', 'unitofmeasure', 'pack', 'bottle'],
+                exclude_keywords=('price', 'cost', 'rate', 'stock', 'qty', 'quantity', 'count')
+            )
+
+            cost_price_str, _ = find_col_val(
+                row_items,
+                ['costprice', 'purchaseprice', 'purchaserate', 'purchasecost', 'buyingprice', 'buyprice', 'unitcost', 'landingcost', 'wholesaleprice', 'costrate', 'cost', 'cp']
+            )
+            sell_price_str, _ = find_col_val(
+                row_items,
+                ['sellingprice', 'saleprice', 'sellprice', 'retailprice', 'unitprice', 'sellingrate', 'salerate', 'price', 'rate', 'sp', 'mrp'],
+                exclude_keywords=('cost', 'purchase', 'buy', 'buying', 'landing', 'wholesale')
+            )
+            mrp_str, _ = find_col_val(row_items, ['mrp', 'maxretailprice', 'maximumretailprice'])
+
+            stock_str, _ = find_col_val(
+                row_items,
+                ['stockquantity', 'stockqty', 'currentstock', 'openingstock', 'quantity', 'qty', 'stock', 'count', 'units']
+            )
+            batch_str, _ = find_col_val(row_items, ['batchnumber', 'batchno', 'batch', 'lotnumber', 'lotno', 'lot'])
+            exp_str, raw_exp_val = find_col_val(row_items, ['expirydate', 'expdate', 'expiry', 'exp'])
+            hsn_str, _ = find_col_val(row_items, ['hsncode', 'hsn', 'sac'])
+            gst_str, _ = find_col_val(row_items, ['gstrate', 'gst', 'taxrate', 'tax'])
+            pack_str, _ = find_col_val(row_items, ['packsize', 'packqty', 'unitsize', 'mlperbottle'])
+
+            if not prod_name_str and len(r) > 0 and r[0]:
+                prod_name_str = str(r[0]).strip()
+
+            if not prod_name_str or prod_name_str.lower() in ('product name', 'item name', 'name'):
+                continue
+
+            if not sku_str:
+                sku_str = f"AUTO-{idx:04d}"
+
+            unit = unit_str or 'Pcs'
+            batch_number = batch_str or 'DEFAULT'
+
+            selling_price = Decimal(clean_num(sell_price_str, "0.00"))
+            mrp = Decimal(clean_num(mrp_str, str(selling_price))) if mrp_str else selling_price
+            cost_price = Decimal(clean_num(cost_price_str, "0.00"))
+            stock_qty = int(float(clean_num(stock_str, "0")))
+            gst_rate = Decimal(clean_num(gst_str, "18.00")) if gst_str else Decimal('18.00')
+            pack_size = max(Decimal('0.001'), Decimal(clean_num(pack_str, "1.000"))) if pack_str else Decimal('1.000')
+            hsn_code = hsn_str or '3303'
+
+            expiry_date = None
+            if isinstance(raw_exp_val, (date, datetime)):
+                expiry_date = raw_exp_val.date() if isinstance(raw_exp_val, datetime) else raw_exp_val
+            elif exp_str:
+                exp_clean = exp_str.split(' ')[0]
+                for fmt in ('%Y-%m-%d', '%d/%m/%Y', '%d-%m-%Y', '%Y/%m/%d', '%d.%m.%Y'):
+                    try:
+                        expiry_date = datetime.strptime(exp_clean, fmt).date()
+                        break
+                    except ValueError:
+                        pass
+
+            parsed_items.append({
+                'prod_name_str': prod_name_str,
+                'sku_str': sku_str,
+                'cat_str': cat_str,
+                'unit': unit,
+                'unit_str': unit_str,
+                'pack_size': pack_size,
+                'pack_str': pack_str,
+                'hsn_code': hsn_code,
+                'hsn_str': hsn_str,
+                'gst_rate': gst_rate,
+                'gst_str': gst_str,
+                'batch_number': batch_number,
+                'selling_price': selling_price,
+                'sell_price_str': sell_price_str,
+                'mrp': mrp,
+                'mrp_str': mrp_str,
+                'cost_price': cost_price,
+                'cost_price_str': cost_price_str,
+                'stock_qty': stock_qty,
+                'expiry_date': expiry_date,
+            })
+
         with transaction.atomic():
-            for idx, r in enumerate(data_rows, start=2):
-                if not r or not any(cell is not None and str(cell).strip() != '' for cell in r):
-                    continue
+            # 1. Batch preload & create Categories
+            cat_map = {c.name: c for c in Category.objects.filter(store=store)}
+            missing_cats = sorted({it['cat_str'] for it in parsed_items if it['cat_str'] and it['cat_str'] not in cat_map})
+            if missing_cats:
+                Category.objects.bulk_create([Category(store=store, name=n) for n in missing_cats], ignore_conflicts=True)
+                cat_map = {c.name: c for c in Category.objects.filter(store=store)}
 
-                row_items = [(header_raw[i], r[i]) for i in range(min(len(header_raw), len(r)))]
+            # 2. Batch preload, create & update Products
+            all_skus = list({it['sku_str'] for it in parsed_items})
+            prod_map = {p.sku: p for p in Product.objects.filter(store=store, sku__in=all_skus)}
+            prods_to_create = {}
+            prods_to_update = {}
 
-                prod_name_str, _ = find_col_val(
-                    row_items,
-                    ['productname', 'itemname', 'producttitle', 'itemtitle', 'name', 'product', 'item', 'description', 'title', 'perfume'],
-                    exclude_keywords=('code', 'sku', 'barcode', 'category', 'group', 'type', 'price', 'cost', 'unit', 'batch')
-                )
-                sku_str, _ = find_col_val(
-                    row_items,
-                    ['skubarcode', 'sku', 'barcode', 'productcode', 'itemcode', 'upc', 'ean', 'code', 'hsn'],
-                    exclude_keywords=('price', 'cost', 'name', 'stock', 'qty')
-                )
-                cat_str, _ = find_col_val(row_items, ['category', 'categoryname', 'group', 'producttype', 'type'])
-                unit_str, _ = find_col_val(
-                    row_items,
-                    ['unit', 'uom', 'unitofmeasure', 'pack', 'bottle'],
-                    exclude_keywords=('price', 'cost', 'rate', 'stock', 'qty', 'quantity', 'count')
-                )
-
-                cost_price_str, _ = find_col_val(
-                    row_items,
-                    ['costprice', 'purchaseprice', 'purchaserate', 'purchasecost', 'buyingprice', 'buyprice', 'unitcost', 'landingcost', 'wholesaleprice', 'costrate', 'cost', 'cp']
-                )
-                sell_price_str, _ = find_col_val(
-                    row_items,
-                    ['sellingprice', 'saleprice', 'sellprice', 'retailprice', 'unitprice', 'sellingrate', 'salerate', 'price', 'rate', 'sp', 'mrp'],
-                    exclude_keywords=('cost', 'purchase', 'buy', 'buying', 'landing', 'wholesale')
-                )
-                mrp_str, _ = find_col_val(row_items, ['mrp', 'maxretailprice', 'maximumretailprice'])
-
-                stock_str, _ = find_col_val(
-                    row_items,
-                    ['stockquantity', 'stockqty', 'currentstock', 'openingstock', 'quantity', 'qty', 'stock', 'count', 'units']
-                )
-                batch_str, _ = find_col_val(row_items, ['batchnumber', 'batchno', 'batch', 'lotnumber', 'lotno', 'lot'])
-                exp_str, raw_exp_val = find_col_val(row_items, ['expirydate', 'expdate', 'expiry', 'exp'])
-                hsn_str, _ = find_col_val(row_items, ['hsncode', 'hsn', 'sac'])
-                gst_str, _ = find_col_val(row_items, ['gstrate', 'gst', 'taxrate', 'tax'])
-                pack_str, _ = find_col_val(row_items, ['packsize', 'packqty', 'unitsize', 'mlperbottle'])
-
-                if not prod_name_str and len(r) > 0 and r[0]:
-                    prod_name_str = str(r[0]).strip()
-
-                if not prod_name_str or prod_name_str.lower() in ('product name', 'item name', 'name'):
-                    continue
-
-                if not sku_str:
-                    sku_str = f"AUTO-{idx:04d}"
-
-                unit = unit_str or 'Pcs'
-                batch_number = batch_str or 'DEFAULT'
-
-                selling_price = Decimal(clean_num(sell_price_str, "0.00"))
-                mrp = Decimal(clean_num(mrp_str, str(selling_price))) if mrp_str else selling_price
-                cost_price = Decimal(clean_num(cost_price_str, "0.00"))
-                stock_qty = int(float(clean_num(stock_str, "0")))
-                gst_rate = Decimal(clean_num(gst_str, "18.00")) if gst_str else Decimal('18.00')
-                pack_size = max(Decimal('0.001'), Decimal(clean_num(pack_str, "1.000"))) if pack_str else Decimal('1.000')
-                hsn_code = hsn_str or '3303'
-
-                expiry_date = None
-                if isinstance(raw_exp_val, (date, datetime)):
-                    expiry_date = raw_exp_val.date() if isinstance(raw_exp_val, datetime) else raw_exp_val
-                elif exp_str:
-                    exp_clean = exp_str.split(' ')[0]
-                    for fmt in ('%Y-%m-%d', '%d/%m/%Y', '%d-%m-%Y', '%Y/%m/%d', '%d.%m.%Y'):
-                        try:
-                            expiry_date = datetime.strptime(exp_clean, fmt).date()
-                            break
-                        except ValueError:
-                            pass
-
-                category = None
-                if cat_str:
-                    category, _ = Category.objects.get_or_create(store=store, name=cat_str)
-
-                product, created = Product.objects.get_or_create(
-                    store=store,
-                    sku=sku_str,
-                    defaults={
-                        'name': prod_name_str,
-                        'category': category,
-                        'unit': unit,
-                        'pack_size': pack_size,
-                        'hsn_code': hsn_code,
-                        'gst_rate': gst_rate,
-                    }
-                )
-
-                if created:
-                    imported_count += 1
-                else:
-                    product.is_active = True
-                    product.name = prod_name_str
-                    if category:
-                        product.category = category
-                    if unit_str:
-                        product.unit = unit_str
-                    if pack_str:
-                        product.pack_size = pack_size
-                    if hsn_str:
-                        product.hsn_code = hsn_str
-                    if gst_str:
-                        product.gst_rate = gst_rate
-                    product.save()
+            for it in parsed_items:
+                sku = it['sku_str']
+                cat_obj = cat_map.get(it['cat_str']) if it['cat_str'] else None
+                if sku in prod_map:
+                    prod = prod_map[sku]
+                    prod.is_active = True
+                    prod.name = it['prod_name_str']
+                    if cat_obj:
+                        prod.category = cat_obj
+                    if it['unit_str']:
+                        prod.unit = it['unit_str']
+                    if it['pack_str']:
+                        prod.pack_size = it['pack_size']
+                    if it['hsn_str']:
+                        prod.hsn_code = it['hsn_str']
+                    if it['gst_str']:
+                        prod.gst_rate = it['gst_rate']
+                    prods_to_update[sku] = prod
                     updated_count += 1
-
-                existing_batch = Batch.objects.filter(
-                    product=product,
-                    batch_number=batch_number,
-                    expiry_date=expiry_date
-                ).first()
-
-                if existing_batch:
-                    if cost_price_str:
-                        existing_batch.cost_price = cost_price
-                    if sell_price_str:
-                        existing_batch.selling_price = selling_price
-                    if mrp_str or sell_price_str:
-                        existing_batch.mrp = mrp
-                    if update_mode == 'replace':
-                        existing_batch.current_stock = stock_qty
-                    elif update_mode == 'add':
-                        existing_batch.current_stock += stock_qty
-                    existing_batch.save()
+                elif sku in prods_to_create:
+                    prod = prods_to_create[sku]
+                    prod.name = it['prod_name_str']
+                    if cat_obj:
+                        prod.category = cat_obj
+                    if it['unit_str']:
+                        prod.unit = it['unit_str']
+                    if it['pack_str']:
+                        prod.pack_size = it['pack_size']
+                    if it['hsn_str']:
+                        prod.hsn_code = it['hsn_str']
+                    if it['gst_str']:
+                        prod.gst_rate = it['gst_rate']
                 else:
-                    Batch.objects.create(
-                        product=product,
-                        batch_number=batch_number,
-                        expiry_date=expiry_date,
-                        cost_price=cost_price,
-                        selling_price=selling_price,
-                        mrp=mrp,
-                        current_stock=0 if (not created and update_mode == 'prices_only') else stock_qty
+                    prods_to_create[sku] = Product(
+                        store=store,
+                        sku=sku,
+                        name=it['prod_name_str'],
+                        category=cat_obj,
+                        unit=it['unit'],
+                        pack_size=it['pack_size'],
+                        hsn_code=it['hsn_code'],
+                        gst_rate=it['gst_rate'],
                     )
+                    imported_count += 1
+
+            if prods_to_create:
+                Product.objects.bulk_create(list(prods_to_create.values()), batch_size=500)
+            if prods_to_update:
+                Product.objects.bulk_update(
+                    list(prods_to_update.values()),
+                    ['is_active', 'name', 'category', 'unit', 'pack_size', 'hsn_code', 'gst_rate'],
+                    batch_size=500,
+                )
+
+            # Reload products so every SKU has a populated DB primary key
+            if all_skus:
+                prod_map = {p.sku: p for p in Product.objects.filter(store=store, sku__in=all_skus)}
+
+            # 3. Batch preload, create & update Batches
+            prod_ids = [p.id for p in prod_map.values()]
+            existing_batches = {
+                (b.product_id, b.batch_number, b.expiry_date): b
+                for b in Batch.objects.filter(product_id__in=prod_ids)
+            } if prod_ids else {}
+
+            batches_to_create = {}
+            batches_to_update = {}
+
+            for it in parsed_items:
+                prod = prod_map[it['sku_str']]
+                bkey = (prod.id, it['batch_number'], it['expiry_date'])
+                was_existing_prod = it['sku_str'] in prods_to_update
+
+                if bkey in existing_batches:
+                    batch = existing_batches[bkey]
+                    if it['cost_price_str']:
+                        batch.cost_price = it['cost_price']
+                    if it['sell_price_str']:
+                        batch.selling_price = it['selling_price']
+                    if it['mrp_str'] or it['sell_price_str']:
+                        batch.mrp = it['mrp']
+                    if update_mode == 'replace':
+                        batch.current_stock = it['stock_qty']
+                    elif update_mode == 'add':
+                        batch.current_stock += it['stock_qty']
+                    batches_to_update[bkey] = batch
+                elif bkey in batches_to_create:
+                    batch = batches_to_create[bkey]
+                    if it['cost_price_str']:
+                        batch.cost_price = it['cost_price']
+                    if it['sell_price_str']:
+                        batch.selling_price = it['selling_price']
+                    if it['mrp_str'] or it['sell_price_str']:
+                        batch.mrp = it['mrp']
+                    if update_mode == 'replace':
+                        batch.current_stock = it['stock_qty']
+                    elif update_mode == 'add':
+                        batch.current_stock += it['stock_qty']
+                else:
+                    batches_to_create[bkey] = Batch(
+                        product=prod,
+                        batch_number=it['batch_number'],
+                        expiry_date=it['expiry_date'],
+                        cost_price=it['cost_price'],
+                        selling_price=it['selling_price'],
+                        mrp=it['mrp'],
+                        current_stock=0 if (was_existing_prod and update_mode == 'prices_only') else it['stock_qty'],
+                    )
+
+            if batches_to_create:
+                Batch.objects.bulk_create(list(batches_to_create.values()), batch_size=500)
+            if batches_to_update:
+                Batch.objects.bulk_update(
+                    list(batches_to_update.values()),
+                    ['cost_price', 'selling_price', 'mrp', 'current_stock'],
+                    batch_size=500,
+                )
 
         record_activity(
             store, request.user, 'INVENTORY_IMPORT', 'Batch', '',

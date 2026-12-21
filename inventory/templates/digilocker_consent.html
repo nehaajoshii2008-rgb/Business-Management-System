@@ -1,0 +1,53 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>DigiLocker OAuth Consent (Sandbox) | VyaparSetu</title>
+    <link href="/static/vendor/bootstrap/bootstrap.min.css" rel="stylesheet">
+    <link href="/static/vendor/bootstrap-icons/bootstrap-icons.css" rel="stylesheet">
+</head>
+<body class="bg-light d-flex align-items-center justify-content-center min-vh-100 p-3">
+    <div class="card shadow-lg border-0 rounded-4 p-4" style="max-width: 460px; width: 100%;">
+        <div class="d-flex align-items-center justify-content-between mb-3">
+            <div class="d-flex align-items-center gap-2">
+                <div class="rounded-3 bg-primary text-white d-flex align-items-center justify-content-center" style="width: 42px; height: 42px;">
+                    <i class="bi bi-shield-lock-fill fs-5"></i>
+                </div>
+                <div>
+                    <h5 class="fw-bold mb-0">DigiLocker Consent</h5>
+                    <small class="text-muted">OAuth 2.0 + PKCE Sandbox Simulator</small>
+                </div>
+            </div>
+            <span class="badge bg-info text-dark">PKCE S256</span>
+        </div>
+
+        <div class="alert alert-primary small mb-3">
+            <strong>VyaparSetu POS</strong> is requesting read-only verification of your identity via <strong>DigiLocker</strong>.
+            Your full 12-digit Aadhaar number is <strong>never shared</strong> with the application.
+        </div>
+
+        <ul class="list-group list-group-flush small mb-3 border rounded">
+            <li class="list-group-item"><i class="bi bi-check-circle-fill text-success me-2"></i>Verify Identity Status (Aadhaar e-KYC Verified)</li>
+            <li class="list-group-item"><i class="bi bi-check-circle-fill text-success me-2"></i>Masked Aadhaar Last 4 Digits + Reference ID only</li>
+            <li class="list-group-item text-muted">
+                <strong>CSRF State:</strong> <code>{{ oauth_state|truncatechars:18 }}</code><br>
+                <strong>PKCE Challenge:</strong> <code>{{ code_challenge|truncatechars:22 }}</code>
+            </li>
+        </ul>
+
+        <div class="d-grid gap-2">
+            <a href="{% url 'kyc_digilocker_callback' %}?code=DIGI-OK&state={{ oauth_state|urlencode }}" class="btn btn-primary fw-bold py-2">
+                <i class="bi bi-patch-check-fill me-1"></i>Allow &amp; Verify via DigiLocker
+            </a>
+            <a href="{% url 'kyc_digilocker_callback' %}?error=access_denied&state={{ oauth_state|urlencode }}" class="btn btn-outline-danger btn-sm fw-bold">
+                <i class="bi bi-x-circle me-1"></i>Deny &amp; Return
+            </a>
+        </div>
+
+        <p class="text-muted small text-center mt-3 mb-0">
+            Configure <code>DIGILOCKER_CLIENT_ID</code> &amp; <code>DIGILOCKER_CLIENT_SECRET</code> in Render Environment to redirect to live <code>digilocker.meripehchaan.gov.in</code>.
+        </p>
+    </div>
+</body>
+</html>

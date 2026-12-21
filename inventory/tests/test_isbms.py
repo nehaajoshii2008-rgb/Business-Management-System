@@ -289,6 +289,79 @@ class TestKycValidationAndPrivacy:
         assert any(c[0].endswith("/kyc/aadhaar/okyc/otp") for c in calls)
         assert any(c[0].endswith("/kyc/aadhaar/okyc/otp/verify") for c in calls)
 
+    def test_digilocker_oauth_pkce_state_security_and_live_exchange(self, monkeypatch):
+        from unittest.mock import patch
+        from urllib.parse import urlparse, parse_qs
+
+        # 1. Sandbox DigiLocker OAuth start sets CSRF state + PKCE verifier
+        client = Client()
+        start_resp = client.get(reverse("kyc_digilocker_start") + "?next=register")
+        assert start_resp.status_code == 200
+        oauth_sess = client.session["digilocker_oauth"]
+        state = oauth_sess["state"]
+        assert len(oauth_sess["code_verifier"]) >= 40
+
+        # Tampered state must be rejected cleanly
+        bad_cb = client.get(reverse("kyc_digilocker_callback"), {"code": "DIGI-OK", "state": "wrong-state"})
+        assert bad_cb.status_code == 302
+        assert "kyc_aadhaar_verified" not in client.session
+
+        # Fresh start -> valid callback -> Zero Aadhaar Exposure registration works
+        client.get(reverse("kyc_digilocker_start") + "?next=register")
+        state = client.session["digilocker_oauth"]["state"]
+        good_cb = client.get(reverse("kyc_digilocker_callback"), {"code": "DIGI-OK", "state": state})
+        assert good_cb.status_code == 302
+        assert client.session["kyc_aadhaar_verified"]["digilocker_verified"] is True
+
+        # Register without entering raw 12-digit Aadhaar (Zero Aadhaar Exposure)
+        reg_resp = client.post(
+            reverse("register"),
+            data={
+                "shop_name": "DigiLocker Store",
+                "owner_full_name": "Ramesh Joshi",
+                "store_type": "GENERAL",
+                "username": "9811223344",
+                "password": "StrongPassword!123",
+                "upi_id": "ramesh@upi",
+                "pan_number": "ABCPE1234F",
+                "kyc_consent": "on",
+            },
+        )
+        assert reg_resp.status_code == 302
+        created_store = StoreProfile.objects.get(owner__username="9811223344")
+        assert created_store.kyc_status == "VERIFIED"
+
+        # 2. Live DigiLocker OAuth 2.0 mode redirects to DigiLocker with PKCE S256 & exchanges code
+        monkeypatch.setenv("DIGILOCKER_CLIENT_ID", "dl_client_999")
+        monkeypatch.setenv("DIGILOCKER_CLIENT_SECRET", "dl_secret_999")
+
+        live_start = client.get(reverse("kyc_digilocker_start") + "?next=kyc_verify")
+        assert live_start.status_code == 302
+        parsed = urlparse(live_start["Location"])
+        qs = parse_qs(parsed.query)
+        assert parsed.path == "/public/oauth2/1/authorize"
+        assert qs["code_challenge_method"] == ["S256"]
+        assert qs["client_id"] == ["dl_client_999"]
+        live_state = qs["state"][0]
+
+        with patch(
+            "inventory.services.kyc._http_form_json",
+            return_value={"access_token": "dl_access_tok_123"},
+        ) as mock_tok, patch(
+            "inventory.services.kyc._http_get_json",
+            return_value={"digilockerid": "DL-USER-8877", "name": "Ramesh Joshi", "masked_aadhaar": "XXXX-XXXX-4740"},
+        ):
+            live_cb = client.get(
+                reverse("kyc_digilocker_callback"),
+                {"code": "AUTH-CODE-XYZ", "state": live_state},
+            )
+            assert live_cb.status_code == 302
+            assert mock_tok.call_count == 1
+            created_store.refresh_from_db()
+            assert created_store.kyc_status == "VERIFIED"
+            assert created_store.aadhaar_last4 == "4740"
+            assert created_store.kyc_provider == "digilocker_oauth2"
+
 
 @pytest.mark.django_db
 class TestPosBillingUnitConversionKhata:

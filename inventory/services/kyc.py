@@ -781,3 +781,166 @@ def verify_digilocker_sandbox(auth_code, owner_name):
         "provider": "sandbox_digilocker",
         "reason": "",
     }
+
+
+def is_digilocker_live():
+    """Return True when live DigiLocker / MeriPehchaan OAuth client credentials are configured."""
+    return bool(os.environ.get("DIGILOCKER_CLIENT_ID", "").strip())
+
+
+def get_digilocker_base_url():
+    """Return DigiLocker OAuth base URL (official MeriPehchaan by default)."""
+    return (
+        os.environ.get("DIGILOCKER_BASE_URL", "https://digilocker.meripehchaan.gov.in")
+        .strip()
+        .rstrip("/")
+    )
+
+
+def generate_pkce_pair():
+    """
+    Generate PKCE (RFC 7636) code_verifier and S256 code_challenge pair
+    to protect DigiLocker OAuth authorization codes from interception.
+    """
+    verifier = secrets.token_urlsafe(48)
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+    return verifier, challenge
+
+
+def build_digilocker_auth_url(redirect_uri, state, code_challenge):
+    """Build official DigiLocker / MeriPehchaan OAuth 2.0 authorization URL with state + PKCE."""
+    client_id = os.environ.get("DIGILOCKER_CLIENT_ID", "").strip()
+    scope = os.environ.get("DIGILOCKER_SCOPE", "openid").strip() or "openid"
+    params = urllib.parse.urlencode(
+        {
+            "response_type": "code",
+            "client_id": client_id,
+            "redirect_uri": redirect_uri,
+            "state": state,
+            "code_challenge": code_challenge,
+            "code_challenge_method": "S256",
+            "scope": scope,
+        }
+    )
+    return f"{get_digilocker_base_url()}/public/oauth2/1/authorize?{params}"
+
+
+def _http_form_json(url, form_data, headers=None, timeout=12):
+    """POST application/x-www-form-urlencoded payload and parse JSON response."""
+    encoded = urllib.parse.urlencode(form_data).encode("utf-8")
+    req_headers = {"Content-Type": "application/x-www-form-urlencoded"}
+    if headers:
+        req_headers.update(headers)
+    req = urllib.request.Request(url, data=encoded, headers=req_headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8") or "{}")
+    except urllib.error.HTTPError as err:
+        err_body = err.read().decode("utf-8", errors="ignore")
+        raise RuntimeError(f"HTTP {err.code}: {err_body[:240]}")
+
+
+def _http_get_json(url, headers=None, timeout=12):
+    """GET JSON endpoint with bearer headers."""
+    req = urllib.request.Request(url, headers=headers or {}, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8") or "{}")
+    except urllib.error.HTTPError as err:
+        err_body = err.read().decode("utf-8", errors="ignore")
+        raise RuntimeError(f"HTTP {err.code}: {err_body[:240]}")
+
+
+def exchange_digilocker_code(auth_code, redirect_uri, code_verifier):
+    """
+    Exchange DigiLocker OAuth authorization code + PKCE verifier for access token,
+    then fetch verified user info without ever storing full 12-digit Aadhaar.
+    """
+    client_id = os.environ.get("DIGILOCKER_CLIENT_ID", "").strip()
+    client_secret = os.environ.get("DIGILOCKER_CLIENT_SECRET", "").strip()
+    if not client_id:
+        return {
+            "success": False,
+            "verified": False,
+            "reference_id": "",
+            "last4": "",
+            "verified_name": "",
+            "provider": "digilocker_oauth2",
+            "reason": "DIGILOCKER_CLIENT_ID is not configured.",
+        }
+
+    base_url = get_digilocker_base_url()
+    token_payload = {
+        "grant_type": "authorization_code",
+        "code": str(auth_code or "").strip(),
+        "redirect_uri": redirect_uri,
+        "client_id": client_id,
+        "code_verifier": code_verifier,
+    }
+    if client_secret:
+        token_payload["client_secret"] = client_secret
+
+    try:
+        tok_data = _http_form_json(f"{base_url}/public/oauth2/1/token", token_payload)
+        access_token = str(tok_data.get("access_token") or "").strip()
+        if not access_token:
+            return {
+                "success": True,
+                "verified": False,
+                "reference_id": "",
+                "last4": "",
+                "verified_name": "",
+                "provider": "digilocker_oauth2",
+                "reason": tok_data.get("error_description") or "DigiLocker did not return an access token.",
+            }
+
+        user_info = {}
+        try:
+            user_info = _http_get_json(
+                f"{base_url}/public/oauth2/1/user",
+                headers={"Authorization": f"Bearer {access_token}"},
+            )
+        except Exception:
+            # Some providers include identity claims in the token response directly
+            user_info = tok_data
+
+        digilocker_id = str(
+            user_info.get("digilockerid")
+            or tok_data.get("digilockerid")
+            or user_info.get("sub")
+            or uuid.uuid4().hex[:12]
+        ).strip()
+        verified_name = str(
+            user_info.get("name") or tok_data.get("name") or ""
+        ).strip()
+
+        # Extract only last 4 digits if DigiLocker returns masked uid/eaadhaar; never keep full Aadhaar
+        raw_uid_hint = str(
+            user_info.get("masked_aadhaar")
+            or user_info.get("uid")
+            or user_info.get("eaadhaar")
+            or ""
+        )
+        digits = "".join(filter(str.isdigit, raw_uid_hint))
+        last4 = digits[-4:] if len(digits) >= 4 else ""
+
+        return {
+            "success": True,
+            "verified": True,
+            "reference_id": f"DIGI-{digilocker_id[:16].upper()}",
+            "last4": last4,
+            "verified_name": verified_name,
+            "provider": "digilocker_oauth2",
+            "reason": "",
+        }
+    except Exception as exc:
+        return {
+            "success": False,
+            "verified": False,
+            "reference_id": "",
+            "last4": "",
+            "verified_name": "",
+            "provider": "digilocker_oauth2",
+            "reason": f"DigiLocker OAuth verification failed: {str(exc)}",
+        }

@@ -101,10 +101,28 @@
 
             <!-- Security KYC Verification Section -->
             <div class="border border-secondary rounded p-3 mb-3 bg-dark bg-opacity-50">
-                <div class="d-flex justify-content-between align-items-center mb-2">
-                    <h6 class="fw-bold text-success mb-0"><i class="bi bi-shield-lock-fill me-1"></i>Merchant KYC Verification (PAN + Aadhaar)</h6>
+                <div class="d-flex justify-content-between align-items-center mb-2 flex-wrap gap-1">
+                    <h6 class="fw-bold text-success mb-0"><i class="bi bi-shield-lock-fill me-1"></i>Merchant KYC Verification (PAN + Aadhaar / DigiLocker)</h6>
                     <span class="badge bg-info text-dark text-uppercase">{{ kyc_provider|default:"sandbox" }}</span>
                 </div>
+
+                {% if digilocker_error %}
+                <div class="alert alert-danger py-2 small mb-2">{{ digilocker_error }}</div>
+                {% endif %}
+
+                {% if digilocker_verified %}
+                <div class="alert alert-success py-2 small d-flex justify-content-between align-items-center mb-2">
+                    <span><i class="bi bi-patch-check-fill me-1"></i><strong>DigiLocker Verified!</strong> (Ref: <code>{{ digilocker_verified.reference_id }}</code> — Zero Aadhaar Exposure)</span>
+                </div>
+                {% else %}
+                <div class="d-flex align-items-center justify-content-between flex-wrap gap-2 p-2 mb-2 rounded bg-black bg-opacity-50 border border-primary">
+                    <span class="small text-info"><i class="bi bi-shield-check me-1"></i><strong>Safest Option:</strong> Verify directly with DigiLocker (no need to type 12-digit Aadhaar)</span>
+                    <a href="{% url 'kyc_digilocker_start' %}?next=register" class="btn btn-primary btn-sm fw-bold">
+                        <i class="bi bi-box-arrow-up-right me-1"></i>Verify with DigiLocker {% if not digilocker_live %}(Sandbox){% endif %}
+                    </a>
+                </div>
+                {% endif %}
+
                 <div class="row g-2">
                     <div class="col-6">
                         <label class="form-label text-slate-300 small fw-bold">PAN Card Number *</label>
@@ -112,9 +130,9 @@
                         <small class="text-muted" style="font-size: 0.7rem;">Encrypted at rest &amp; masked (ABCDE****F)</small>
                     </div>
                     <div class="col-6">
-                        <label class="form-label text-slate-300 small fw-bold">Aadhaar Card Number *</label>
+                        <label class="form-label text-slate-300 small fw-bold">Aadhaar Number {% if not digilocker_verified %}*{% else %}(Optional - DigiLocker Verified){% endif %}</label>
                         <div class="input-group">
-                            <input type="text" name="aadhaar_number" id="reg-aadhaar" class="form-control bg-dark text-white border-secondary" placeholder="1234 5678 9012" maxlength="14" required>
+                            <input type="text" name="aadhaar_number" id="reg-aadhaar" class="form-control bg-dark text-white border-secondary" placeholder="{% if digilocker_verified %}Verified via DigiLocker{% else %}1234 5678 9012{% endif %}" maxlength="14" {% if not digilocker_verified %}required{% endif %}>
                             <button type="button" class="btn btn-outline-info btn-sm fw-bold" onclick="sendRegAadhaarOtp()">Send OTP</button>
                         </div>
                         <small class="text-muted" style="font-size: 0.7rem;">Only last 4 digits saved (Verhoeff checked)</small>

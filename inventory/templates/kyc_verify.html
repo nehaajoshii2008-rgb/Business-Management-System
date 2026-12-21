@@ -110,11 +110,21 @@
                 </div>
                 <div class="col-md-6">
                     <div class="border rounded p-3 h-100">
-                        <div class="fw-bold mb-2"><i class="bi bi-folder-check text-primary me-1"></i>DigiLocker (Sandbox)</div>
-                        <p class="small text-muted mb-2">Enter 12-digit Aadhaar above (if not yet saved) and DigiLocker code <code>DIGI-OK</code>.</p>
-                        <div class="input-group">
+                        <div class="d-flex justify-content-between align-items-center mb-2">
+                            <div class="fw-bold"><i class="bi bi-folder-check text-primary me-1"></i>DigiLocker OAuth 2.0 + PKCE</div>
+                            {% if digilocker_live %}
+                                <span class="badge bg-success">Live MeriPehchaan</span>
+                            {% else %}
+                                <span class="badge bg-info text-dark">Sandbox</span>
+                            {% endif %}
+                        </div>
+                        <p class="small text-muted mb-2">Safest Zero Aadhaar Exposure flow: authenticates via DigiLocker OAuth (<code>state</code> + <code>PKCE S256</code>).</p>
+                        <a href="{% url 'kyc_digilocker_start' %}?next=kyc_verify" class="btn btn-primary fw-bold w-100 mb-2">
+                            <i class="bi bi-box-arrow-up-right me-1"></i>Verify with DigiLocker {% if not digilocker_live %}(Sandbox OAuth){% endif %}
+                        </a>
+                        <div class="input-group input-group-sm">
                             <input type="text" id="digilocker-code" class="form-control text-uppercase" value="DIGI-OK" placeholder="DIGI-OK">
-                            <button type="button" class="btn btn-primary fw-bold" onclick="verifyDigiLocker()">Verify DigiLocker</button>
+                            <button type="button" class="btn btn-outline-primary fw-bold" onclick="verifyDigiLocker()">Quick Sandbox Code</button>
                         </div>
                     </div>
                 </div>

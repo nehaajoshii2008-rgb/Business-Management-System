@@ -15,6 +15,8 @@ urlpatterns = [
 
     # Merchant KYC Verification & Rate-Limited OTP/DigiLocker APIs
     path('kyc/verify/', views.kyc_verify_view, name='kyc_verify'),
+    path('kyc/digilocker/start/', views.kyc_digilocker_start, name='kyc_digilocker_start'),
+    path('kyc/digilocker/callback/', views.kyc_digilocker_callback, name='kyc_digilocker_callback'),
     path('api/kyc/send-otp/', views.api_kyc_send_otp, name='api_kyc_send_otp'),
     path('api/kyc/verify-otp/', views.api_kyc_verify_otp, name='api_kyc_verify_otp'),
     path('api/kyc/digilocker/', views.api_kyc_digilocker, name='api_kyc_digilocker'),

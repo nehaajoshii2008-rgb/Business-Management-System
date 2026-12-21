@@ -7,6 +7,7 @@ import os
 import hmac
 import hashlib
 import base64
+import secrets
 import urllib.parse
 import urllib.request
 import urllib.error
@@ -15,6 +16,7 @@ from datetime import timedelta, date, datetime
 
 from django.shortcuts import render, get_object_or_404, redirect
 from django.http import JsonResponse, HttpResponse
+from django.urls import reverse
 from django.core.paginator import Paginator
 from django.db import transaction
 from django.db.models import Sum, F, Q, Count, ProtectedError
@@ -47,6 +49,10 @@ from .services.kyc import (
     send_aadhaar_otp,
     verify_aadhaar_otp,
     verify_digilocker_sandbox,
+    is_digilocker_live,
+    generate_pkce_pair,
+    build_digilocker_auth_url,
+    exchange_digilocker_code,
     get_kyc_provider,
 )
 
@@ -176,34 +182,49 @@ def register_view(request):
             }
         }
 
+        session_aadhaar = request.session.get('kyc_aadhaar_verified') or {}
+        digilocker_ok = bool(session_aadhaar.get('verified') and session_aadhaar.get('digilocker_verified'))
+        extra_ctx = {
+            **form_ctx,
+            'kyc_provider': get_kyc_provider(),
+            'digilocker_live': is_digilocker_live(),
+            'digilocker_verified': session_aadhaar if digilocker_ok else None,
+        }
+
         if not username or not password or not shop_name or not owner_full_name:
-            return render(request, 'register.html', {**form_ctx, 'error': 'Shop Name, Owner Full Name, Username, and Password are required.'})
+            return render(request, 'register.html', {**extra_ctx, 'error': 'Shop Name, Owner Full Name, Username, and Password are required.'})
 
         if not kyc_consent:
-            return render(request, 'register.html', {**form_ctx, 'error': 'Please accept the KYC verification & privacy consent checkbox to proceed.'})
+            return render(request, 'register.html', {**extra_ctx, 'error': 'Please accept the KYC verification & privacy consent checkbox to proceed.'})
 
         # Format validations BEFORE calling any external/sandbox KYC API
         is_pan_valid, pan_msg = validate_pan_card(pan_number)
         if not is_pan_valid:
-            return render(request, 'register.html', {**form_ctx, 'error': f"PAN Format Check Failed: {pan_msg}"})
+            return render(request, 'register.html', {**extra_ctx, 'error': f"PAN Format Check Failed: {pan_msg}"})
 
-        if not validate_aadhaar_verhoeff(aadhaar_number):
-            return render(request, 'register.html', {**form_ctx, 'error': "Aadhaar Format Check Failed: Invalid 12-digit Aadhaar checksum."})
+        if aadhaar_number:
+            if not validate_aadhaar_verhoeff(aadhaar_number):
+                return render(request, 'register.html', {**extra_ctx, 'error': "Aadhaar Format Check Failed: Invalid 12-digit Aadhaar checksum."})
+            aadhaar_last4 = aadhaar_number[-4:]
+        elif digilocker_ok:
+            # Zero Aadhaar Exposure: user authenticated directly on DigiLocker without typing 12 digits
+            aadhaar_last4 = str(session_aadhaar.get('last4', '') or '')[:4]
+        else:
+            return render(request, 'register.html', {**extra_ctx, 'error': "Aadhaar Format Check Failed: Enter a valid 12-digit Aadhaar or verify via DigiLocker."})
 
         is_gst_valid, gst_msg = validate_gstin(gstin)
         if not is_gst_valid:
-            return render(request, 'register.html', {**form_ctx, 'error': f"GSTIN Check Failed: {gst_msg}"})
+            return render(request, 'register.html', {**extra_ctx, 'error': f"GSTIN Check Failed: {gst_msg}"})
 
         if User.objects.filter(username=username).exists():
-            return render(request, 'register.html', {**form_ctx, 'error': 'Username/Mobile number already registered. Please login.'})
+            return render(request, 'register.html', {**extra_ctx, 'error': 'Username/Mobile number already registered. Please login.'})
 
-        # Extract only last 4 digits of Aadhaar; never store or log the full 12 digits
-        aadhaar_last4 = aadhaar_number[-4:]
+        # Never store or log the full 12 digits
         aadhaar_number = ''
 
         allowed, rate_msg = _check_kyc_rate_limit(request)
         if not allowed:
-            return render(request, 'register.html', {**form_ctx, 'error': rate_msg})
+            return render(request, 'register.html', {**extra_ctx, 'error': rate_msg})
 
         pan_res = verify_pan_with_provider(pan_number, owner_full_name)
         ip_addr = _get_client_ip(request)
@@ -211,10 +232,9 @@ def register_view(request):
         pan_digest = hash_pan(pan_number)
 
         # Check if user already completed Aadhaar OTP / DigiLocker in the current browser session
-        session_aadhaar = request.session.get('kyc_aadhaar_verified') or {}
         aadhaar_verified_now = (
             session_aadhaar.get('verified') is True
-            and session_aadhaar.get('last4') == aadhaar_last4
+            and (digilocker_ok or session_aadhaar.get('last4') == aadhaar_last4)
         )
 
         if not pan_res.get('verified'):
@@ -279,7 +299,14 @@ def register_view(request):
             return redirect('kyc_verify')
         return redirect('pos')
 
-    return render(request, 'register.html', {'kyc_provider': get_kyc_provider()})
+    session_aadhaar = request.session.get('kyc_aadhaar_verified') or {}
+    digilocker_ok = bool(session_aadhaar.get('verified') and session_aadhaar.get('digilocker_verified'))
+    return render(request, 'register.html', {
+        'kyc_provider': get_kyc_provider(),
+        'digilocker_live': is_digilocker_live(),
+        'digilocker_verified': session_aadhaar if digilocker_ok else None,
+        'digilocker_error': request.session.pop('digilocker_error', ''),
+    })
 
 
 @require_http_methods(["POST"])
@@ -522,6 +549,186 @@ def api_kyc_digilocker(request):
     })
 
 
+@require_http_methods(["GET"])
+def kyc_digilocker_start(request):
+    """
+    Start OAuth 2.0 + PKCE DigiLocker authentication (Zero Aadhaar Exposure).
+    Redirects to official MeriPehchaan / DigiLocker when DIGILOCKER_CLIENT_ID is configured,
+    or shows the built-in PKCE OAuth consent simulator in sandbox mode.
+    """
+    store = get_user_store(request) if request.user.is_authenticated and not is_admin(request.user) else None
+    requested_next = request.GET.get('next', '').strip()
+    if requested_next in ('register', 'kyc_verify'):
+        next_target = requested_next
+    else:
+        next_target = 'kyc_verify' if store else 'register'
+
+    allowed, rate_msg = _check_kyc_rate_limit(request, store=store)
+    if not allowed:
+        if next_target == 'kyc_verify' and store:
+            messages.error(request, rate_msg)
+            return redirect('kyc_verify')
+        request.session['digilocker_error'] = rate_msg
+        return redirect('register')
+
+    oauth_state = secrets.token_urlsafe(24)
+    code_verifier, code_challenge = generate_pkce_pair()
+    request.session['digilocker_oauth'] = {
+        'state': oauth_state,
+        'code_verifier': code_verifier,
+        'next': next_target,
+        'expires_at': int(timezone.now().timestamp()) + 600,
+    }
+    request.session.modified = True
+
+    redirect_uri = request.build_absolute_uri(reverse('kyc_digilocker_callback'))
+    if is_digilocker_live():
+        return redirect(build_digilocker_auth_url(redirect_uri, oauth_state, code_challenge))
+
+    return render(request, 'digilocker_consent.html', {
+        'oauth_state': oauth_state,
+        'code_challenge': code_challenge,
+        'next_target': next_target,
+    })
+
+
+@require_http_methods(["GET"])
+def kyc_digilocker_callback(request):
+    """
+    OAuth 2.0 + PKCE callback handler for DigiLocker.
+    Verifies CSRF state with constant-time comparison, pops one-time session state,
+    and exchanges the authorization code without ever saving full 12-digit Aadhaar.
+    """
+    store = get_user_store(request) if request.user.is_authenticated and not is_admin(request.user) else None
+    oauth_sess = request.session.pop('digilocker_oauth', None) or {}
+    request.session.modified = True
+
+    next_target = oauth_sess.get('next') if oauth_sess.get('next') in ('register', 'kyc_verify') else ('kyc_verify' if store else 'register')
+
+    def _fail_redirect(err_msg):
+        if next_target == 'kyc_verify' and store:
+            messages.error(request, err_msg)
+            return redirect('kyc_verify')
+        request.session['digilocker_error'] = err_msg
+        return redirect('register')
+
+    returned_state = str(request.GET.get('state', '')).strip()
+    expected_state = str(oauth_sess.get('state', '')).strip()
+    now_ts = int(timezone.now().timestamp())
+
+    if not oauth_sess or not expected_state or not hmac.compare_digest(returned_state, expected_state):
+        KycVerificationAttempt.objects.create(
+            store=store,
+            ip_address=_get_client_ip(request),
+            attempt_type='DIGILOCKER',
+            status='FAILED',
+            provider='digilocker_oauth2' if is_digilocker_live() else 'sandbox_digilocker',
+            failure_reason='Invalid or expired OAuth state token.',
+        )
+        return _fail_redirect('DigiLocker security check failed (invalid OAuth state). Please try again.')
+
+    if oauth_sess.get('expires_at') and now_ts > int(oauth_sess['expires_at']):
+        return _fail_redirect('DigiLocker verification session expired. Please try again.')
+
+    oauth_err = str(request.GET.get('error', '')).strip()
+    if oauth_err:
+        reason = str(request.GET.get('error_description') or f'DigiLocker consent was cancelled ({oauth_err}).').strip()
+        KycVerificationAttempt.objects.create(
+            store=store,
+            ip_address=_get_client_ip(request),
+            attempt_type='DIGILOCKER',
+            status='FAILED',
+            provider='digilocker_oauth2' if is_digilocker_live() else 'sandbox_digilocker',
+            failure_reason=reason,
+        )
+        return _fail_redirect(reason)
+
+    auth_code = str(request.GET.get('code', '')).strip()
+    if not auth_code:
+        return _fail_redirect('Missing DigiLocker authorization code.')
+
+    redirect_uri = request.build_absolute_uri(reverse('kyc_digilocker_callback'))
+    if is_digilocker_live():
+        res = exchange_digilocker_code(auth_code, redirect_uri, oauth_sess.get('code_verifier', ''))
+    else:
+        owner_name = store.owner_full_name if store else 'Sandbox Owner'
+        res = verify_digilocker_sandbox(auth_code, owner_name)
+        res.setdefault('last4', '')
+        res.setdefault('verified_name', '')
+
+    ok = bool(res.get('success') and res.get('verified'))
+    last4 = str(res.get('last4', '') or (store.aadhaar_last4 if store else ''))[:4]
+    ref_id = str(res.get('reference_id', '') or '')
+    provider_name = str(res.get('provider', 'digilocker_oauth2'))
+
+    KycVerificationAttempt.objects.create(
+        store=store,
+        ip_address=_get_client_ip(request),
+        attempt_type='DIGILOCKER',
+        status='SUCCESS' if ok else 'FAILED',
+        pan_masked=store.pan_masked if store else '',
+        aadhaar_last4=last4,
+        provider=provider_name,
+        reference_id=ref_id,
+        failure_reason=res.get('reason', ''),
+    )
+
+    if not ok:
+        if store:
+            store.kyc_status = 'FAILED'
+            store.kyc_failure_reason = res.get('reason') or 'DigiLocker verification failed.'
+            store.save(update_fields=['kyc_status', 'kyc_failure_reason'])
+        return _fail_redirect(res.get('reason') or 'DigiLocker verification failed.')
+
+    request.session['kyc_aadhaar_verified'] = {
+        'verified': True,
+        'digilocker_verified': True,
+        'last4': last4,
+        'reference_id': ref_id,
+        'provider': provider_name,
+        'verified_name': res.get('verified_name', ''),
+    }
+    request.session.modified = True
+
+    if store and next_target == 'kyc_verify':
+        if last4:
+            store.aadhaar_last4 = last4
+        store.kyc_consent_given = True
+        if not store.kyc_consent_at:
+            store.kyc_consent_at = timezone.now()
+        store.kyc_provider = provider_name
+        raw_pan = store.get_pan_decrypted()
+        if raw_pan:
+            pan_res = verify_pan_with_provider(raw_pan, store.owner_full_name)
+            if pan_res.get('verified'):
+                prev_status = store.kyc_status
+                store.kyc_status = 'VERIFIED'
+                store.kyc_failure_reason = ''
+                store.kyc_reference_id = f"{pan_res.get('reference_id')} | {ref_id}".strip(' |')
+                store.kyc_verified_at = timezone.now()
+                store.save()
+                record_activity(
+                    store, request.user, 'KYC_STATUS_CHANGE', 'StoreProfile', store.id,
+                    old_value={'kyc_status': prev_status},
+                    new_value={'kyc_status': 'VERIFIED', 'provider': provider_name},
+                    request=request,
+                )
+                messages.success(request, f'Verified via DigiLocker ({ref_id})! Merchant KYC is now VERIFIED.')
+            else:
+                store.kyc_status = 'FAILED'
+                store.kyc_failure_reason = pan_res.get('reason') or 'PAN verification failed.'
+                store.save()
+                messages.error(request, store.kyc_failure_reason)
+        else:
+            store.kyc_status = 'PENDING'
+            store.kyc_reference_id = ref_id
+            store.save()
+            messages.success(request, f'DigiLocker verified ({ref_id})! Now complete Step 1 PAN verification above.')
+        return redirect('kyc_verify')
+
+    return redirect(f"{reverse('register')}?digilocker=verified")
+
+
 @login_required
 def kyc_verify_view(request):
     """Merchant KYC Status & Re-verification page for logged-in shopkeepers."""
@@ -621,6 +828,7 @@ def kyc_verify_view(request):
         'store': store,
         'attempts': attempts,
         'kyc_provider': get_kyc_provider(),
+        'digilocker_live': is_digilocker_live(),
     })
 
 

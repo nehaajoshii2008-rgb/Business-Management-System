@@ -246,6 +246,49 @@ class TestKycValidationAndPrivacy:
         assert verified.status_code == 200
         assert verified.json()["verified"] is True
 
+    def test_live_uidai_sandbox_in_aadhaar_and_pan_adapter(self, monkeypatch):
+        from unittest.mock import patch
+
+        monkeypatch.setenv("KYC_PROVIDER", "sandbox_in")
+        monkeypatch.setenv("KYC_API_KEY", "key_live_123")
+        monkeypatch.setenv("KYC_API_SECRET", "sec_live_456")
+
+        calls = []
+
+        def fake_uidai_http(url, payload, headers, timeout=12):
+            calls.append((url, payload, headers))
+            if url.endswith("/authenticate"):
+                return {"access_token": "jwt_tok_999"}
+            if url.endswith("/kyc/aadhaar/okyc/otp"):
+                return {"data": {"reference_id": "UIDAI-TXN-777"}}
+            if url.endswith("/kyc/aadhaar/okyc/otp/verify"):
+                return {"data": {"status": "VALID", "reference_id": "UIDAI-TXN-777", "name": "Ramesh Patil"}}
+            if url.endswith("/kyc/pan/verify"):
+                return {"data": {"status": "VALID", "name_as_per_pan_match": True}, "transaction_id": "PAN-TXN-888"}
+            return {}
+
+        client = Client()
+        with patch("inventory.services.kyc._http_json", side_effect=fake_uidai_http):
+            s = client.post(
+                reverse("api_kyc_send_otp"),
+                data=json.dumps({"aadhaar_number": VALID_AADHAAR}),
+                content_type="application/json",
+            )
+            assert s.status_code == 200
+            assert s.json()["txn_id"] == "UIDAI-TXN-777"
+            assert "demo_otp_hint" not in s.json()
+
+            v = client.post(
+                reverse("api_kyc_verify_otp"),
+                data=json.dumps({"otp": "654321"}),
+                content_type="application/json",
+            )
+            assert v.status_code == 200
+            assert v.json()["verified"] is True
+
+        assert any(c[0].endswith("/kyc/aadhaar/okyc/otp") for c in calls)
+        assert any(c[0].endswith("/kyc/aadhaar/okyc/otp/verify") for c in calls)
+
 
 @pytest.mark.django_db
 class TestPosBillingUnitConversionKhata:

@@ -874,3 +874,9 @@ class TestExpensesActivityLogAndDailyClosing:
         assert locked_resp.status_code == 429
         assert ActivityLog.objects.filter(action="LOGIN_LOCKED").exists()
 
+        # 4. WhiteNoise serves static assets cleanly even when DEBUG=False
+        assert dj_settings.WHITENOISE_USE_FINDERS is True
+        from django.contrib.staticfiles.finders import find as find_static
+        assert find_static("vendor/bootstrap.min.css")
+        assert find_static("images/bms_icon.svg")
+

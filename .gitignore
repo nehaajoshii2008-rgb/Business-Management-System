@@ -58,6 +58,7 @@ venv.bak/
 # Environment Variables
 .env
 .venv
+staticfiles/
 
 # IDE / Editor settings
 .vscode/

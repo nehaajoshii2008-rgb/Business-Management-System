@@ -36,6 +36,8 @@ from .models import (
 )
 from .services.audit import record_activity
 from .services.kyc import (
+    OTP_MAX_ATTEMPTS,
+    OTP_TTL_SECONDS,
     validate_aadhaar_verhoeff,
     validate_pan_card,
     validate_gstin,
@@ -235,6 +237,7 @@ def register_view(request):
             user = User.objects.create_user(
                 username=username,
                 password=password,
+                email=request.POST.get('email', '').strip(),
                 first_name=shop_name
             )
 
@@ -293,8 +296,10 @@ def api_kyc_send_otp(request):
         return JsonResponse({'error': 'Invalid JSON payload'}, status=400)
 
     aadhaar_raw = str(data.get('aadhaar_number', '')).strip().replace(' ', '').replace('-', '')
+    email = str(data.get('email', '')).strip() or (request.user.email if request.user.is_authenticated else '')
+    phone = str(data.get('phone', '')).strip() or (store.phone if store else '')
     ip_addr = _get_client_ip(request)
-    res = send_aadhaar_otp(aadhaar_raw)
+    res = send_aadhaar_otp(aadhaar_raw, recipient_email=email, recipient_phone=phone)
     aadhaar_raw = ''  # Clear immediately from local scope
 
     KycVerificationAttempt.objects.create(
@@ -315,22 +320,36 @@ def api_kyc_send_otp(request):
         'txn_id': res['txn_id'],
         'last4': res['last4'],
         'provider': res['provider'],
+        'otp_hash': res.get('otp_hash', ''),
+        'expires_at': int(timezone.now().timestamp()) + OTP_TTL_SECONDS,
+        'attempts_left': OTP_MAX_ATTEMPTS,
     }
+    request.session.modified = True
+
+    if res['provider'] == 'sms_otp':
+        msg = f"Real SMS OTP sent to mobile {res.get('sent_to')} (valid for 5 mins)."
+    elif res['provider'] == 'email_otp':
+        msg = f"Real OTP sent to {res.get('sent_to')} (valid for 5 mins)."
+    elif res['provider'] == 'sandbox':
+        msg = f"Sandbox OTP generated for Aadhaar ending in {res['last4']}."
+    else:
+        msg = f"UIDAI OTP sent to phone linked with Aadhaar ending in {res['last4']}."
+
     resp_payload = {
         'success': True,
         'txn_id': res['txn_id'],
         'last4': res['last4'],
         'provider': res['provider'],
-        'message': f"OTP sent for Aadhaar ending in {res['last4']}.",
+        'message': msg,
     }
-    if res.get('demo_otp'):
-        resp_payload['demo_otp_hint'] = f"Sandbox Demo OTP: {res['demo_otp']}"
+    if res['provider'] == 'sandbox' and res.get('demo_otp'):
+        resp_payload['demo_otp_hint'] = f"Sandbox Random OTP: {res['demo_otp']}"
     return JsonResponse(resp_payload)
 
 
 @require_http_methods(["POST"])
 def api_kyc_verify_otp(request):
-    """Rate-limited endpoint to verify Aadhaar OTP and optionally complete logged-in shop KYC."""
+    """Rate-limited endpoint to verify Aadhaar/Email OTP with expiry & attempt limits."""
     store = get_user_store(request) if request.user.is_authenticated and not is_admin(request.user) else None
     allowed, rate_msg = _check_kyc_rate_limit(request, store=store)
     if not allowed:
@@ -346,10 +365,20 @@ def api_kyc_verify_otp(request):
     txn_id = str(data.get('txn_id') or pending.get('txn_id') or '').strip()
     last4 = str(pending.get('last4') or (store.aadhaar_last4 if store else '')).strip()
 
-    if not txn_id or not last4:
-        return JsonResponse({'error': 'Please send an Aadhaar OTP first.'}, status=400)
+    if not txn_id or not last4 or not pending:
+        return JsonResponse({'error': 'Please send an OTP first.'}, status=400)
 
-    res = verify_aadhaar_otp(txn_id, otp_code, last4)
+    now_ts = int(timezone.now().timestamp())
+    if pending.get('expires_at') and now_ts > int(pending['expires_at']):
+        request.session.pop('kyc_otp_pending', None)
+        return JsonResponse({'error': 'OTP expired after 5 minutes. Please request a new OTP.'}, status=400)
+
+    attempts_left = int(pending.get('attempts_left', OTP_MAX_ATTEMPTS))
+    if attempts_left <= 0:
+        request.session.pop('kyc_otp_pending', None)
+        return JsonResponse({'error': 'Too many wrong OTP attempts. Please request a new OTP.'}, status=400)
+
+    res = verify_aadhaar_otp(txn_id, otp_code, last4, expected_hash=pending.get('otp_hash', ''))
     ip_addr = _get_client_ip(request)
     ok = bool(res.get('success') and res.get('verified'))
 
@@ -366,11 +395,20 @@ def api_kyc_verify_otp(request):
     )
 
     if not ok:
+        remaining = attempts_left - 1
+        if remaining <= 0:
+            request.session.pop('kyc_otp_pending', None)
+            err_msg = 'Incorrect OTP. Maximum attempts reached — please request a new OTP.'
+        else:
+            pending['attempts_left'] = remaining
+            request.session['kyc_otp_pending'] = pending
+            request.session.modified = True
+            err_msg = f"{res.get('reason') or 'Incorrect OTP.'} ({remaining} attempt(s) left)"
         if store:
             store.kyc_status = 'FAILED'
-            store.kyc_failure_reason = res.get('reason') or 'Aadhaar OTP verification failed.'
+            store.kyc_failure_reason = err_msg
             store.save(update_fields=['kyc_status', 'kyc_failure_reason'])
-        return JsonResponse({'error': res.get('reason') or 'Aadhaar OTP verification failed.'}, status=400)
+        return JsonResponse({'error': err_msg}, status=400)
 
     request.session['kyc_aadhaar_verified'] = {
         'verified': True,

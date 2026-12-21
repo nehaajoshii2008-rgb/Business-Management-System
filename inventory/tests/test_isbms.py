@@ -8,10 +8,12 @@
 import hmac
 import hashlib
 import json
+import re
 from decimal import Decimal
 from datetime import timedelta
 import pytest
 from django.contrib.auth.models import User
+from django.core import mail
 from django.test import Client
 from django.urls import reverse
 from django.utils import timezone
@@ -145,6 +147,104 @@ class TestKycValidationAndPrivacy:
         )
         assert r6.status_code == 429
         assert KycVerificationAttempt.objects.count() >= 5
+
+    def test_real_email_otp_and_attempt_lockout_security(self, monkeypatch):
+        monkeypatch.setenv("KYC_PROVIDER", "email_otp")
+        client = Client()
+
+        # 1. Requires valid email in email_otp mode
+        no_email = client.post(
+            reverse("api_kyc_send_otp"),
+            data=json.dumps({"aadhaar_number": VALID_AADHAAR}),
+            content_type="application/json",
+        )
+        assert no_email.status_code == 400
+
+        # 2. Sends random cryptographic OTP to email and NEVER returns demo_otp in JSON
+        mail.outbox.clear()
+        sent = client.post(
+            reverse("api_kyc_send_otp"),
+            data=json.dumps({"aadhaar_number": VALID_AADHAAR, "email": "owner@vyapar.test"}),
+            content_type="application/json",
+        )
+        assert sent.status_code == 200
+        sent_data = sent.json()
+        assert "demo_otp_hint" not in sent_data
+        assert len(mail.outbox) == 1
+        match = re.search(r"\b(\d{6})\b", mail.outbox[0].body)
+        assert match is not None
+        real_otp = match.group(1)
+
+        # 3. Wrong OTP decrements attempts & rejects; correct OTP succeeds once and cannot be replayed
+        wrong = client.post(
+            reverse("api_kyc_verify_otp"),
+            data=json.dumps({"otp": "000000"}),
+            content_type="application/json",
+        )
+        assert wrong.status_code == 400
+        assert "2 attempt(s) left" in wrong.json()["error"]
+
+        good = client.post(
+            reverse("api_kyc_verify_otp"),
+            data=json.dumps({"otp": real_otp}),
+            content_type="application/json",
+        )
+        assert good.status_code == 200
+        assert good.json()["verified"] is True
+
+        # Replay of the same OTP must be rejected
+        replay = client.post(
+            reverse("api_kyc_verify_otp"),
+            data=json.dumps({"otp": real_otp}),
+            content_type="application/json",
+        )
+        assert replay.status_code == 400
+
+    def test_real_sms_otp_dispatch_and_verification(self, monkeypatch):
+        from unittest.mock import patch
+
+        monkeypatch.setenv("KYC_PROVIDER", "sms_otp")
+        monkeypatch.setenv("FAST2SMS_API_KEY", "test_fast2sms_secret")
+        client = Client()
+
+        # 1. Invalid phone rejected clearly
+        bad_phone = client.post(
+            reverse("api_kyc_send_otp"),
+            data=json.dumps({"aadhaar_number": VALID_AADHAAR, "phone": "12345"}),
+            content_type="application/json",
+        )
+        assert bad_phone.status_code == 400
+
+        # 2. Valid Indian mobile dispatches real SMS gateway call and never leaks OTP in response JSON
+        captured = {}
+
+        def fake_http_json(url, payload, headers, timeout=12):
+            captured["url"] = url
+            captured["payload"] = payload
+            captured["headers"] = headers
+            return {"return": True}
+
+        with patch("inventory.services.kyc._http_json", side_effect=fake_http_json):
+            sent = client.post(
+                reverse("api_kyc_send_otp"),
+                data=json.dumps({"aadhaar_number": VALID_AADHAAR, "phone": "+91 9876543210"}),
+                content_type="application/json",
+            )
+        assert sent.status_code == 200
+        sent_json = sent.json()
+        assert "demo_otp_hint" not in sent_json
+        assert "XXXXXX3210" in sent_json["message"]
+        assert captured["payload"]["numbers"] == "9876543210"
+        real_sms_otp = captured["payload"]["variables_values"]
+
+        # 3. Verify using dispatched SMS OTP -> succeeds & marks session verified
+        verified = client.post(
+            reverse("api_kyc_verify_otp"),
+            data=json.dumps({"otp": real_sms_otp}),
+            content_type="application/json",
+        )
+        assert verified.status_code == 200
+        assert verified.json()["verified"] is True
 
 
 @pytest.mark.django_db

@@ -77,12 +77,17 @@
             <div class="row g-2 mb-3">
                 <div class="col-6">
                     <label class="form-label text-slate-300 small fw-bold">Username / Mobile *</label>
-                    <input type="text" name="username" class="form-control bg-dark text-white border-secondary" placeholder="9876543210" value="{{ form_data.username|default:'' }}" required>
+                    <input type="text" name="username" id="reg-username" class="form-control bg-dark text-white border-secondary" placeholder="9876543210" value="{{ form_data.username|default:'' }}" required>
                 </div>
                 <div class="col-6">
                     <label class="form-label text-slate-300 small fw-bold">Password *</label>
                     <input type="password" name="password" class="form-control bg-dark text-white border-secondary" placeholder="Create password" required>
                 </div>
+            </div>
+
+            <div class="mb-3">
+                <label class="form-label text-slate-300 small fw-bold">Owner Email {% if kyc_provider == 'email_otp' %}*{% else %}(Optional / Real Email OTP){% endif %}</label>
+                <input type="email" name="email" id="reg-email" class="form-control bg-dark text-white border-secondary" placeholder="owner@shop.com" value="{{ form_data.email|default:'' }}" {% if kyc_provider == 'email_otp' %}required{% endif %}>
             </div>
 
             <div class="mb-3">
@@ -98,7 +103,7 @@
             <div class="border border-secondary rounded p-3 mb-3 bg-dark bg-opacity-50">
                 <div class="d-flex justify-content-between align-items-center mb-2">
                     <h6 class="fw-bold text-success mb-0"><i class="bi bi-shield-lock-fill me-1"></i>Merchant KYC Verification (PAN + Aadhaar)</h6>
-                    <span class="badge bg-info text-dark">Sandbox Mode</span>
+                    <span class="badge bg-info text-dark text-uppercase">{{ kyc_provider|default:"sandbox" }}</span>
                 </div>
                 <div class="row g-2">
                     <div class="col-6">
@@ -120,7 +125,7 @@
                 <div id="reg-otp-box" class="mt-2 p-2 rounded border border-info bg-black bg-opacity-50 d-none">
                     <div id="reg-otp-hint" class="small text-info fw-bold mb-1"></div>
                     <div class="input-group input-group-sm">
-                        <input type="text" id="reg-otp-input" class="form-control bg-dark text-white border-secondary" placeholder="Enter 6-digit OTP (123456 in Sandbox)" maxlength="6">
+                        <input type="text" id="reg-otp-input" class="form-control bg-dark text-white border-secondary" placeholder="Enter 6-digit OTP" maxlength="6">
                         <button type="button" class="btn btn-success fw-bold" onclick="verifyRegAadhaarOtp()">Verify OTP</button>
                     </div>
                     <div id="reg-otp-status" class="small mt-1"></div>
@@ -152,15 +157,19 @@
         </form>
 
         <script>
+            let pendingRegTxnId = '';
+
             function getRegCsrfToken() {
-                const el = document.querySelector('input[name="csrfmiddlewaretoken"]');
-                if (el && el.value) return el.value;
                 const match = document.cookie.match(/(?:^|; )csrftoken=([^;]+)/);
-                return match ? decodeURIComponent(match[1]) : '';
+                if (match && match[1]) return decodeURIComponent(match[1]);
+                const el = document.querySelector('input[name="csrfmiddlewaretoken"]');
+                return (el && el.value) ? el.value : '';
             }
 
             async function sendRegAadhaarOtp() {
                 const aadhaar = document.getElementById('reg-aadhaar').value.trim();
+                const email = (document.getElementById('reg-email')?.value || '').trim();
+                const phone = (document.getElementById('reg-username')?.value || '').trim();
                 const statusEl = document.getElementById('reg-otp-status');
                 const hintEl = document.getElementById('reg-otp-hint');
                 const box = document.getElementById('reg-otp-box');
@@ -174,18 +183,21 @@
                             'Content-Type': 'application/json',
                             'X-CSRFToken': getRegCsrfToken()
                         },
-                        body: JSON.stringify({ aadhaar_number: aadhaar })
+                        body: JSON.stringify({ aadhaar_number: aadhaar, email: email, phone: phone })
                     });
-                    const data = await res.json();
+                    const rawText = await res.text();
+                    let data = {};
+                    try { data = JSON.parse(rawText); } catch (e) {}
                     if (res.ok && data.success) {
+                        pendingRegTxnId = data.txn_id || '';
                         hintEl.innerText = data.demo_otp_hint ? `${data.message} (${data.demo_otp_hint})` : data.message;
                         statusEl.innerHTML = '';
                     } else {
                         hintEl.innerText = '';
-                        statusEl.innerHTML = `<span class="text-danger fw-bold">${data.error || 'Could not send OTP'}</span>`;
+                        statusEl.innerHTML = `<span class="text-danger fw-bold">${data.error || ('Server returned HTTP ' + res.status)}</span>`;
                     }
                 } catch (err) {
-                    statusEl.innerHTML = '<span class="text-danger">Network error sending OTP.</span>';
+                    statusEl.innerHTML = '<span class="text-danger">Network error sending OTP. Please retry.</span>';
                 }
             }
 
@@ -200,16 +212,18 @@
                             'Content-Type': 'application/json',
                             'X-CSRFToken': getRegCsrfToken()
                         },
-                        body: JSON.stringify({ otp: otp })
+                        body: JSON.stringify({ otp: otp, txn_id: pendingRegTxnId })
                     });
-                    const data = await res.json();
+                    const rawText = await res.text();
+                    let data = {};
+                    try { data = JSON.parse(rawText); } catch (e) {}
                     if (res.ok && data.success) {
                         statusEl.innerHTML = `<span class="text-success fw-bold"><i class="bi bi-check-circle-fill me-1"></i>${data.message}</span>`;
                     } else {
-                        statusEl.innerHTML = `<span class="text-danger fw-bold">${data.error || 'OTP verification failed'}</span>`;
+                        statusEl.innerHTML = `<span class="text-danger fw-bold">${data.error || ('Verification failed (HTTP ' + res.status + '). Click Send OTP and try again.')}</span>`;
                     }
                 } catch (err) {
-                    statusEl.innerHTML = '<span class="text-danger">Network error verifying OTP.</span>';
+                    statusEl.innerHTML = '<span class="text-danger">Network error verifying OTP. Please retry.</span>';
                 }
             }
         </script>

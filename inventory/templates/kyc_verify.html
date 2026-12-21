@@ -87,13 +87,23 @@
                 <div class="col-md-6">
                     <div class="border rounded p-3 h-100">
                         <div class="fw-bold mb-2"><i class="bi bi-phone-fill text-success me-1"></i>Aadhaar OTP Verification</div>
+                        {% if kyc_provider == 'email_otp' %}
+                        <input type="email" id="otp-email-input" class="form-control mb-2" value="{{ user.email|default:'' }}" placeholder="Owner Email for Real OTP">
+                        <input type="hidden" id="otp-phone-input" value="{{ store.phone|default:'' }}">
+                        {% elif kyc_provider == 'sms_otp' %}
+                        <input type="hidden" id="otp-email-input" value="{{ user.email|default:'' }}">
+                        <input type="text" id="otp-phone-input" class="form-control mb-2" value="{{ store.phone|default:'' }}" placeholder="10-digit Mobile for SMS OTP" maxlength="13">
+                        {% else %}
+                        <input type="hidden" id="otp-email-input" value="{{ user.email|default:'' }}">
+                        <input type="hidden" id="otp-phone-input" value="{{ store.phone|default:'' }}">
+                        {% endif %}
                         <div class="input-group mb-2">
                             <input type="text" id="otp-aadhaar-input" class="form-control" placeholder="Enter 12-digit Aadhaar" maxlength="14">
                             <button type="button" class="btn btn-outline-primary fw-bold" onclick="sendKycOtp()">Send OTP</button>
                         </div>
                         <div id="kyc-otp-hint" class="small text-info fw-bold mb-2"></div>
                         <div class="input-group">
-                            <input type="text" id="kyc-otp-code" class="form-control" placeholder="6-digit OTP (123456)" maxlength="6">
+                            <input type="text" id="kyc-otp-code" class="form-control" placeholder="Enter 6-digit OTP" maxlength="6">
                             <button type="button" class="btn btn-success fw-bold" onclick="verifyKycOtp()">Verify OTP</button>
                         </div>
                     </div>
@@ -152,13 +162,15 @@
 <script>
     async function sendKycOtp() {
         const aadhaar = document.getElementById('otp-aadhaar-input').value.trim();
+        const email = (document.getElementById('otp-email-input')?.value || '').trim();
+        const phone = (document.getElementById('otp-phone-input')?.value || '').trim();
         const hint = document.getElementById('kyc-otp-hint');
         hint.innerText = 'Sending OTP...';
         try {
             const res = await fetch('/api/kyc/send-otp/', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', 'X-CSRFToken': getCookie('csrftoken') },
-                body: JSON.stringify({ aadhaar_number: aadhaar })
+                body: JSON.stringify({ aadhaar_number: aadhaar, email: email, phone: phone })
             });
             const data = await res.json();
             if (res.ok && data.success) {

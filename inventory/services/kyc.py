@@ -8,12 +8,41 @@ import hmac
 import json
 import os
 import re
+import secrets
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
 from cryptography.fernet import Fernet, InvalidToken
 from django.conf import settings
+from django.core.exceptions import ValidationError
+from django.core.mail import send_mail
+from django.core.validators import validate_email
+
+
+OTP_TTL_SECONDS = 300  # 5 minutes
+OTP_MAX_ATTEMPTS = 3
+
+
+def generate_secure_otp():
+    """Generate a cryptographically random 6-digit OTP (no static backdoor)."""
+    return f"{secrets.randbelow(900000) + 100000}"
+
+
+def hash_otp(txn_id, otp_code):
+    """Hash OTP with HMAC-SHA256 using SECRET_KEY so plaintext OTP is never saved in session."""
+    key = (settings.SECRET_KEY or "vyapaarsetu-otp").encode("utf-8")
+    msg = f"{txn_id}:{otp_code}".encode("utf-8")
+    return hmac.new(key, msg, hashlib.sha256).hexdigest()
+
+
+def verify_otp_hash(txn_id, otp_code, expected_hash):
+    """Constant-time OTP verification against stored HMAC-SHA256 digest."""
+    if not (txn_id and otp_code and expected_hash):
+        return False
+    actual_hash = hash_otp(txn_id, otp_code)
+    return hmac.compare_digest(actual_hash, str(expected_hash))
 
 
 # Tables used by the official Verhoeff checksum algorithm for 12-digit Aadhaar numbers
@@ -296,10 +325,121 @@ def verify_pan_with_provider(pan_number, owner_name):
         }
 
 
-def send_aadhaar_otp(aadhaar_number):
+def _http_json(url, payload, headers, timeout=12):
+    """Send a JSON POST request and return parsed JSON."""
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json", **headers},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def _get_sandbox_in_token(base_url, api_key, api_secret):
+    """Authenticate against Sandbox.co.in API v2 to obtain short-lived access_token."""
+    data = _http_json(
+        f"{base_url}/authenticate",
+        {},
+        {"x-api-key": api_key, "x-api-secret": api_secret, "x-api-version": "1.0"},
+    )
+    return str(data.get("access_token") or (data.get("data") or {}).get("access_token") or "")
+
+
+def _normalize_mobile_10(raw_phone):
+    """Normalize Indian mobile input to last 10 digits (returns '' if invalid)."""
+    digits = "".join(filter(str.isdigit, str(raw_phone or "")))
+    if len(digits) == 12 and digits.startswith("91"):
+        digits = digits[2:]
+    elif len(digits) == 11 and digits.startswith("0"):
+        digits = digits[1:]
+    if len(digits) != 10 or digits[0] not in ("6", "7", "8", "9"):
+        return ""
+    return digits
+
+
+def _dispatch_real_sms(mobile_10, otp_code, last4):
+    """
+    Send a real 6-digit OTP via Twilio, Fast2SMS, or a configured SMS_WEBHOOK_URL.
+    Returns (ok, gateway_name, error_reason).
+    """
+    twilio_sid = os.environ.get("TWILIO_ACCOUNT_SID", "").strip()
+    twilio_token = os.environ.get("TWILIO_AUTH_TOKEN", "").strip()
+    twilio_from = os.environ.get("TWILIO_FROM_NUMBER", "").strip()
+    fast2sms_key = os.environ.get("FAST2SMS_API_KEY", "").strip()
+    webhook_url = os.environ.get("SMS_WEBHOOK_URL", "").strip()
+    webhook_token = os.environ.get("SMS_WEBHOOK_TOKEN", "").strip()
+
+    message_text = (
+        f"Your VyaparSetu verification OTP for Aadhaar ending {last4} is {otp_code}. "
+        "Valid for 5 minutes. Do not share."
+    )
+
+    try:
+        if twilio_sid and twilio_token and twilio_from:
+            auth_b64 = base64.b64encode(f"{twilio_sid}:{twilio_token}".encode("utf-8")).decode("ascii")
+            form_data = urllib.parse.urlencode({
+                "To": f"+91{mobile_10}",
+                "From": twilio_from,
+                "Body": message_text,
+            }).encode("utf-8")
+            req = urllib.request.Request(
+                f"https://api.twilio.com/2010-04-01/Accounts/{twilio_sid}/Messages.json",
+                data=form_data,
+                headers={"Authorization": f"Basic {auth_b64}"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=12) as resp:
+                if 200 <= resp.status < 300:
+                    return True, "twilio", ""
+            return False, "twilio", "Twilio SMS API rejected the request."
+
+        if fast2sms_key:
+            _http_json(
+                "https://www.fast2sms.com/dev/bulkV2",
+                {
+                    "route": "otp",
+                    "variables_values": otp_code,
+                    "numbers": mobile_10,
+                },
+                {"authorization": fast2sms_key},
+            )
+            return True, "fast2sms", ""
+
+        if webhook_url:
+            headers = {"Authorization": f"Bearer {webhook_token}"} if webhook_token else {}
+            _http_json(
+                webhook_url,
+                {
+                    "phone": f"+91{mobile_10}",
+                    "mobile_10": mobile_10,
+                    "otp": otp_code,
+                    "message": message_text,
+                },
+                headers,
+            )
+            return True, "sms_webhook", ""
+
+        return (
+            False,
+            "sms_otp",
+            "SMS gateway is not configured. Set FAST2SMS_API_KEY, TWILIO_* vars, or SMS_WEBHOOK_URL in Render.",
+        )
+    except Exception as exc:
+        return False, "sms_otp", f"SMS send failed: {str(exc)}"
+
+
+def send_aadhaar_otp(aadhaar_number, recipient_email="", recipient_phone=""):
     """
     Validate 12-digit Aadhaar using Verhoeff checksum and initiate OTP.
-    Returns only the last 4 digits and a transaction ID (never stores full Aadhaar).
+    Supports:
+    - 'sms_otp': Generates a cryptographically random 6-digit OTP and sends via Twilio/Fast2SMS/Webhook.
+    - 'email_otp': Generates a cryptographically random 6-digit OTP, emails it via SMTP,
+      and returns only its HMAC-SHA256 digest (never exposes OTP in API response).
+    - 'sandbox_in' / 'cashfree' / 'surepass' / 'setu': Calls live UIDAI Aadhaar OKYC APIs.
+    - 'sandbox': Generates a random single-use 6-digit OTP for local development/testing.
+    Never stores or logs the full 12-digit Aadhaar number.
     """
     clean_num = "".join(filter(str.isdigit, str(aadhaar_number or "")))
     if not validate_aadhaar_verhoeff(clean_num):
@@ -314,21 +454,105 @@ def send_aadhaar_otp(aadhaar_number):
     last4 = clean_num[-4:]
     provider = get_kyc_provider()
 
-    if provider == "sandbox":
-        txn_id = f"SBX-OTP-{uuid.uuid4().hex[:10].upper()}"
+    if provider in ("sandbox", "email_otp", "sms_otp"):
+        prefix = "SMS" if provider == "sms_otp" else ("EML" if provider == "email_otp" else "SBX")
+        txn_id = f"{prefix}-OTP-{uuid.uuid4().hex[:10].upper()}"
+        otp_code = generate_secure_otp()
+        otp_digest = hash_otp(txn_id, otp_code)
+
+        if provider == "sms_otp":
+            mobile_10 = _normalize_mobile_10(recipient_phone)
+            if not mobile_10:
+                return {
+                    "success": False,
+                    "last4": last4,
+                    "txn_id": "",
+                    "provider": "sms_otp",
+                    "reason": "Please enter a valid 10-digit Indian mobile number (Username / Mobile) to receive SMS OTP.",
+                }
+            sms_ok, gw_name, sms_err = _dispatch_real_sms(mobile_10, otp_code, last4)
+            if not sms_ok:
+                return {
+                    "success": False,
+                    "last4": last4,
+                    "txn_id": "",
+                    "provider": gw_name,
+                    "reason": sms_err,
+                }
+            return {
+                "success": True,
+                "last4": last4,
+                "txn_id": txn_id,
+                "otp_hash": otp_digest,
+                "provider": "sms_otp",
+                "sent_to": f"XXXXXX{mobile_10[-4:]}",
+                "reason": "",
+            }
+
+        if provider == "email_otp":
+            email_clean = str(recipient_email or "").strip()
+            try:
+                validate_email(email_clean)
+            except ValidationError:
+                return {
+                    "success": False,
+                    "last4": last4,
+                    "txn_id": "",
+                    "provider": provider,
+                    "reason": "Please enter a valid Owner Email address to receive your real verification OTP.",
+                }
+
+            try:
+                send_mail(
+                    subject="VyaparSetu KYC Verification OTP",
+                    message=(
+                        f"Your VyaparSetu verification OTP for Aadhaar ending in {last4} is: {otp_code}\n\n"
+                        "This code is valid for 5 minutes and allows 3 attempts. Do not share it with anyone."
+                    ),
+                    from_email=settings.DEFAULT_FROM_EMAIL,
+                    recipient_list=[email_clean],
+                    fail_silently=False,
+                )
+            except Exception as exc:
+                return {
+                    "success": False,
+                    "last4": last4,
+                    "txn_id": "",
+                    "provider": provider,
+                    "reason": f"Could not send OTP email: {str(exc)}",
+                }
+
+            return {
+                "success": True,
+                "last4": last4,
+                "txn_id": txn_id,
+                "otp_hash": otp_digest,
+                "provider": "email_otp",
+                "sent_to": email_clean,
+                "reason": "",
+            }
+
+        # Sandbox demo mode: still uses random single-use HMAC-hashed OTP (no static backdoor)
         return {
             "success": True,
             "last4": last4,
             "txn_id": txn_id,
+            "otp_hash": otp_digest,
             "provider": "sandbox",
-            "demo_otp": "123456",
+            "demo_otp": otp_code,
             "reason": "",
         }
 
     api_key = os.environ.get("KYC_API_KEY", "").strip()
     api_secret = os.environ.get("KYC_API_SECRET", "").strip()
     base_url = os.environ.get("KYC_BASE_URL", "").strip().rstrip("/")
-    if not (api_key and base_url):
+    default_urls = {
+        "sandbox_in": "https://api.sandbox.co.in",
+        "cashfree": "https://api.cashfree.com",
+        "surepass": "https://kyc-api.surepass.io",
+    }
+    base_url = base_url or default_urls.get(provider, "")
+    if not api_key or not base_url:
         return {
             "success": False,
             "last4": last4,
@@ -338,18 +562,39 @@ def send_aadhaar_otp(aadhaar_number):
         }
 
     try:
-        headers = {"Content-Type": "application/json", "x-api-key": api_key}
-        if api_secret:
-            headers["x-api-secret"] = api_secret
-        req = urllib.request.Request(
-            f"{base_url}/aadhaar/otp",
-            data=json.dumps({"aadhaar_number": clean_num}).encode("utf-8"),
-            headers=headers,
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=12) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        txn_id = str(data.get("reference_id") or data.get("transaction_id") or uuid.uuid4().hex[:10])
+        if provider == "sandbox_in":
+            token = _get_sandbox_in_token(base_url, api_key, api_secret)
+            data = _http_json(
+                f"{base_url}/kyc/aadhaar/okyc/otp",
+                {"@entity": "in.co.sandbox.kyc.aadhaar.okyc.otp.request", "aadhaar_number": clean_num, "consent": "y", "reason": "Merchant KYC"},
+                {"Authorization": token, "x-api-key": api_key, "x-api-version": "2.0"},
+            )
+            inner = data.get("data") or data
+            txn_id = str(inner.get("reference_id") or data.get("transaction_id") or "")
+        elif provider == "cashfree":
+            data = _http_json(
+                f"{base_url}/verification/offline-aadhaar/otp",
+                {"aadhaar_number": clean_num},
+                {"x-client-id": api_key, "x-client-secret": api_secret},
+            )
+            txn_id = str(data.get("ref_id") or data.get("reference_id") or "")
+        elif provider == "surepass":
+            data = _http_json(
+                f"{base_url}/api/v1/aadhaar-v2/generate-otp",
+                {"id_number": clean_num},
+                {"Authorization": f"Bearer {api_key}"},
+            )
+            inner = data.get("data") or data
+            txn_id = str(inner.get("client_id") or data.get("reference_id") or "")
+        else:
+            headers = {"x-api-key": api_key}
+            if api_secret:
+                headers["x-api-secret"] = api_secret
+            data = _http_json(f"{base_url}/aadhaar/otp", {"aadhaar_number": clean_num}, headers)
+            txn_id = str(data.get("reference_id") or data.get("transaction_id") or "")
+
+        if not txn_id:
+            return {"success": False, "last4": last4, "txn_id": "", "provider": provider, "reason": "Provider did not return an OTP reference ID."}
         return {"success": True, "last4": last4, "txn_id": txn_id, "provider": provider, "reason": ""}
     except Exception as exc:
         return {
@@ -361,10 +606,9 @@ def send_aadhaar_otp(aadhaar_number):
         }
 
 
-def verify_aadhaar_otp(txn_id, otp_code, last4):
+def verify_aadhaar_otp(txn_id, otp_code, last4, expected_hash=""):
     """
-    Verify the Aadhaar OTP with the provider.
-    In sandbox mode, OTP '123456' succeeds; any other OTP fails.
+    Verify OTP against HMAC-SHA256 digest (for email_otp/sandbox) or live UIDAI KYC API.
     """
     otp_clean = "".join(filter(str.isdigit, str(otp_code or "")))
     if len(otp_clean) != 6:
@@ -377,30 +621,37 @@ def verify_aadhaar_otp(txn_id, otp_code, last4):
         }
 
     provider = get_kyc_provider()
-    if provider == "sandbox":
-        if otp_clean == "123456":
-            ref_id = f"SBX-AADHAAR-{str(txn_id or uuid.uuid4().hex)[:10].upper()}"
+    if provider in ("sandbox", "email_otp", "sms_otp"):
+        if verify_otp_hash(txn_id, otp_clean, expected_hash):
+            prefix = "SMS-OTP" if provider == "sms_otp" else ("EML-OTP" if provider == "email_otp" else "SBX-AADHAAR")
+            ref_id = f"{prefix}-{str(txn_id or uuid.uuid4().hex)[:10].upper()}"
             return {
                 "success": True,
                 "verified": True,
                 "reference_id": ref_id,
                 "last4": last4,
-                "provider": "sandbox",
+                "provider": provider,
                 "reason": "",
             }
         return {
             "success": True,
             "verified": False,
-            "reference_id": f"SBX-FAIL-{uuid.uuid4().hex[:8].upper()}",
+            "reference_id": f"OTP-FAIL-{uuid.uuid4().hex[:8].upper()}",
             "last4": last4,
-            "provider": "sandbox",
-            "reason": "Incorrect Aadhaar OTP. (Use 123456 in Sandbox mode.)",
+            "provider": provider,
+            "reason": "Incorrect OTP. Please enter the 6-digit code sent to you.",
         }
 
     api_key = os.environ.get("KYC_API_KEY", "").strip()
     api_secret = os.environ.get("KYC_API_SECRET", "").strip()
     base_url = os.environ.get("KYC_BASE_URL", "").strip().rstrip("/")
-    if not (api_key and base_url):
+    default_urls = {
+        "sandbox_in": "https://api.sandbox.co.in",
+        "cashfree": "https://api.cashfree.com",
+        "surepass": "https://kyc-api.surepass.io",
+    }
+    base_url = base_url or default_urls.get(provider, "")
+    if not api_key or not base_url:
         return {
             "success": False,
             "verified": False,
@@ -410,19 +661,41 @@ def verify_aadhaar_otp(txn_id, otp_code, last4):
         }
 
     try:
-        headers = {"Content-Type": "application/json", "x-api-key": api_key}
-        if api_secret:
-            headers["x-api-secret"] = api_secret
-        req = urllib.request.Request(
-            f"{base_url}/aadhaar/verify",
-            data=json.dumps({"reference_id": txn_id, "otp": otp_clean}).encode("utf-8"),
-            headers=headers,
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=12) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-        ok = bool(data.get("verified") or data.get("status") == "VALID")
-        ref_id = str(data.get("reference_id") or txn_id)
+        if provider == "sandbox_in":
+            token = _get_sandbox_in_token(base_url, api_key, api_secret)
+            data = _http_json(
+                f"{base_url}/kyc/aadhaar/okyc/otp/verify",
+                {"@entity": "in.co.sandbox.kyc.aadhaar.okyc.request", "reference_id": str(txn_id), "otp": otp_clean},
+                {"Authorization": token, "x-api-key": api_key, "x-api-version": "2.0"},
+            )
+            inner = data.get("data") or data
+            ok = str(inner.get("status", "")).upper() in ("VALID", "SUCCESS") or bool(inner.get("name"))
+            ref_id = str(inner.get("reference_id") or txn_id)
+        elif provider == "cashfree":
+            data = _http_json(
+                f"{base_url}/verification/offline-aadhaar/verify",
+                {"otp": otp_clean, "ref_id": str(txn_id)},
+                {"x-client-id": api_key, "x-client-secret": api_secret},
+            )
+            ok = str(data.get("status", "")).upper() == "VALID"
+            ref_id = str(data.get("ref_id") or txn_id)
+        elif provider == "surepass":
+            data = _http_json(
+                f"{base_url}/api/v1/aadhaar-v2/submit-otp",
+                {"client_id": str(txn_id), "otp": otp_clean},
+                {"Authorization": f"Bearer {api_key}"},
+            )
+            inner = data.get("data") or data
+            ok = bool(data.get("success")) and bool(inner.get("full_name") or inner.get("aadhaar_number"))
+            ref_id = str(inner.get("client_id") or txn_id)
+        else:
+            headers = {"x-api-key": api_key}
+            if api_secret:
+                headers["x-api-secret"] = api_secret
+            data = _http_json(f"{base_url}/aadhaar/verify", {"reference_id": txn_id, "otp": otp_clean}, headers)
+            ok = bool(data.get("verified") or data.get("status") == "VALID")
+            ref_id = str(data.get("reference_id") or txn_id)
+
         return {
             "success": True,
             "verified": ok,

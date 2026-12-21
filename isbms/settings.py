@@ -4,11 +4,17 @@ Production-ready configuration optimized for Render.com free cloud tier / Python
 """
 
 import os
+import sys
 from pathlib import Path
 import dj_database_url
 
-# Build paths inside the project like this: BASE_DIR / 'subdir'.
-BASE_DIR = Path(__file__).resolve().parent.parent
+# Build paths inside the project (supports both normal Python and frozen PyInstaller .exe)
+if getattr(sys, 'frozen', False):
+    BASE_DIR = Path(getattr(sys, '_MEIPASS', Path(sys.executable).resolve().parent))
+    DATA_DIR = Path(sys.executable).resolve().parent
+else:
+    BASE_DIR = Path(__file__).resolve().parent.parent
+    DATA_DIR = BASE_DIR
 
 # Load local .env file if present (keeps secrets out of code)
 _env_file = BASE_DIR / '.env'
@@ -75,7 +81,14 @@ WSGI_APPLICATION = 'isbms.wsgi.application'
 
 # Database
 # Uses Supabase / PostgreSQL when SUPABASE_DB_URL or DATABASE_URL is configured, or SQLite locally.
-db_path = "/tmp/db.sqlite3" if (os.environ.get('VERCEL') or os.environ.get('NOW_REGION')) else str(BASE_DIR / 'db.sqlite3')
+_local_db = DATA_DIR / 'db.sqlite3'
+if getattr(sys, 'frozen', False) and not _local_db.exists() and (BASE_DIR / 'db.sqlite3').exists():
+    import shutil
+    try:
+        shutil.copy2(str(BASE_DIR / 'db.sqlite3'), str(_local_db))
+    except Exception:
+        pass
+db_path = "/tmp/db.sqlite3" if (os.environ.get('VERCEL') or os.environ.get('NOW_REGION')) else str(_local_db)
 _db_url = os.environ.get('SUPABASE_DB_URL', '').strip() or os.environ.get('DATABASE_URL', '').strip()
 _is_postgres = _db_url.startswith(('postgres://', 'postgresql://'))
 _is_supabase_pooler = _is_postgres and (

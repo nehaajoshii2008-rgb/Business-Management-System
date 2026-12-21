@@ -9,18 +9,41 @@ import time
 import socket
 import threading
 import webbrowser
-from wsgiref.simple_server import make_server
+from wsgiref.simple_server import make_server, WSGIRequestHandler
 
-# Allow loading bundled offline dependencies & project modules on embeddable Python
-_BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+# In --windowed PyInstaller builds, stdout/stderr are None; redirect cleanly to a log file.
+if sys.stdout is None or sys.stderr is None:
+    _log_base = os.path.dirname(sys.executable) if getattr(sys, 'frozen', False) else os.path.dirname(os.path.abspath(__file__))
+    _log_file = open(os.path.join(_log_base, 'vyaparsetu_desktop.log'), 'a', encoding='utf-8', buffering=1)
+    if sys.stdout is None:
+        sys.stdout = _log_file
+    if sys.stderr is None:
+        sys.stderr = _log_file
+
+# Allow loading bundled offline dependencies & project modules on embeddable/frozen Python
+_BASE_DIR = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
 if _BASE_DIR not in sys.path:
     sys.path.insert(0, _BASE_DIR)
 _LOCAL_SITE = os.path.join(_BASE_DIR, '.venv', 'Lib', 'site-packages')
 if os.path.isdir(_LOCAL_SITE) and _LOCAL_SITE not in sys.path:
     sys.path.insert(0, _LOCAL_SITE)
 
+# Force pure offline local SQLite mode in desktop software unless user explicitly sets DESKTOP_USE_CLOUD=1
+if not os.environ.get('DESKTOP_USE_CLOUD'):
+    os.environ.pop('SUPABASE_DB_URL', None)
+    os.environ.pop('DATABASE_URL', None)
+
 # Setup Django Environment
 os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'isbms.settings')
+
+
+class _QuietHandler(WSGIRequestHandler):
+    """Avoid sys.stderr log errors in windowed desktop builds."""
+    def log_message(self, format, *args):
+        try:
+            super().log_message(format, *args)
+        except Exception:
+            pass
 
 def get_free_port():
     """Find a free port on localhost."""
@@ -43,7 +66,7 @@ def run_django_server(host, port):
         from django.core.wsgi import get_wsgi_application
         application = get_wsgi_application()
 
-        httpd = make_server(host, port, application)
+        httpd = make_server(host, port, application, handler_class=_QuietHandler)
         print(f"[VyaparSetu Engine] Desktop server running on http://{host}:{port}")
         httpd.serve_forever()
     except Exception as e:
@@ -65,9 +88,9 @@ def wait_for_server(url, max_retries=40):
     return False
 
 def main():
-    host = '0.0.0.0'
+    host = '127.0.0.1'
     port = 8000
-    
+
     # Try port 8000 first, fallback to free port if busy
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -76,13 +99,11 @@ def main():
     except OSError:
         port = get_free_port()
 
-    local_url = f"http://127.0.0.1:{port}"
-    url = local_url
-    print(f"==================================================")
-    print(f"  VyaparSetu Software")
-    print(f"  Local PC URL:       http://127.0.0.1:{port}")
-    print(f"  Mobile / Wi-Fi URL: http://192.168.0.137:{port}")
-    print(f"==================================================")
+    url = f"http://127.0.0.1:{port}"
+    print("==================================================")
+    print("  VyaparSetu Offline Desktop Software")
+    print(f"  Running locally at: {url}")
+    print("==================================================")
 
     # Start Django server in background daemon thread
     server_thread = threading.Thread(target=run_django_server, args=(host, port), daemon=True)
@@ -91,40 +112,26 @@ def main():
     # Wait until Django server is fully booted up and serving HTTP requests
     server_ready = wait_for_server(url)
     if not server_ready:
-        print("[VyaparSetu Desktop Warning] Server startup timed out. Retrying connection...")
+        print("[VyaparSetu Desktop Warning] Server startup timed out. Continuing...")
 
-    # Launch Browser Access Automatically to Guarantee Working UI
-    def open_browser():
-        time.sleep(0.8)
-        webbrowser.open(url)
-
-    browser_thread = threading.Thread(target=open_browser, daemon=True)
-    browser_thread.start()
-
-    # Launch PyWebView Native Desktop GUI
-    use_pywebview = False
+    # Launch PyWebView Native Desktop GUI window; open system browser only if PyWebView unavailable
     try:
         import webview
         print("[VyaparSetu Desktop] Launching native window via PyWebView...")
-        
-        window = webview.create_window(
-            title='VyaparSetu',
+        webview.create_window(
+            title='VyaparSetu POS & Business Management',
             url=url,
             width=1340,
             height=860,
             min_size=(900, 600),
-            resizable=True
+            resizable=True,
         )
-        use_pywebview = True
-        # Try MS Edge WebView2 first, fallback gracefully if locked (0x800700AA)
         webview.start(private_mode=False)
+        return
     except Exception as err:
-        print(f"[VyaparSetu Desktop Warning] PyWebView window engine note ({err}). Active in system browser.")
-        use_pywebview = False
+        print(f"[VyaparSetu Desktop] Falling back to browser window ({err}).")
+        webbrowser.open(url)
 
-    print("\n==================================================")
-    print("  VyaparSetu Software is Active at: " + url)
-    print("==================================================\n")
     try:
         while True:
             time.sleep(1)

@@ -95,6 +95,39 @@ def _check_kyc_rate_limit(request, store=None, limit=5, window_minutes=10):
     return True, ""
 
 
+def _check_login_rate_limit(request, username='', limit=5, window_minutes=10):
+    """
+    Block brute-force password guessing after `limit` failed logins in `window_minutes`.
+    Counts failures since the latest LOGIN_SUCCESS for that IP/username.
+    """
+    cutoff = timezone.now() - timedelta(minutes=window_minutes)
+    ip_addr = _get_client_ip(request)
+    match_filter = Q(ip_address=ip_addr)
+    if username:
+        match_filter = match_filter | Q(username_snapshot__iexact=username)
+
+    last_ok = (
+        ActivityLog.objects.filter(action='LOGIN_SUCCESS', timestamp__gte=cutoff)
+        .filter(match_filter)
+        .order_by('-timestamp')
+        .first()
+    )
+    window_start = max(cutoff, last_ok.timestamp) if last_ok else cutoff
+    failed_count = (
+        ActivityLog.objects.filter(action='LOGIN_FAILED', timestamp__gt=window_start)
+        .filter(match_filter)
+        .count()
+    )
+    if failed_count >= limit:
+        record_activity(
+            None, None, 'LOGIN_LOCKED', 'User', '',
+            new_value={'attempted_username': username, 'ip': ip_addr},
+            request=request, username_snapshot=username or ip_addr,
+        )
+        return False, f"Too many failed login attempts ({limit}+ tries). Locked for {window_minutes} minutes for security."
+    return True, ""
+
+
 def is_admin(user):
     """Helper to check if logged-in user is Super Admin."""
     return user.is_authenticated and (user.is_superuser or user.is_staff or user.username.lower() == 'admin')
@@ -843,6 +876,10 @@ def login_view(request):
         username = request.POST.get('username', '').strip()
         password = request.POST.get('password', '').strip()
 
+        allowed, lock_msg = _check_login_rate_limit(request, username=username)
+        if not allowed:
+            return render(request, 'login.html', {'error': lock_msg}, status=429)
+
         user = authenticate(request, username=username, password=password)
         if user is not None:
             login(request, user)
@@ -876,16 +913,22 @@ def admin_login_view(request):
         username = request.POST.get('username', '').strip()
         password = request.POST.get('password', '').strip()
 
+        allowed, lock_msg = _check_login_rate_limit(request, username=username)
+        if not allowed:
+            return render(request, 'admin_login.html', {'error': lock_msg}, status=429)
+
         # Bootstrap initial Admin user only if no Admin account exists yet
         if username.lower() == 'admin' and not User.objects.filter(username__iexact='admin').exists():
-            default_pw = os.environ.get('ADMIN_DEFAULT_PASSWORD', 'Admin@123')
-            if password == default_pw:
+            configured_pw = os.environ.get('ADMIN_DEFAULT_PASSWORD', '').strip()
+            default_pw = configured_pw or ('Admin@123' if os.environ.get('DEBUG', 'True').lower() == 'true' else '')
+            if default_pw and password == default_pw:
                 admin_user = User.objects.create_superuser(
                     username='Admin',
                     email='admin@vyapaarsetu.local',
                     password=default_pw,
                 )
                 login(request, admin_user)
+                record_activity(None, admin_user, 'LOGIN_SUCCESS', 'User', admin_user.id, new_value={'role': 'admin_bootstrap'}, request=request)
                 return redirect('admin_dashboard')
 
         matched = User.objects.filter(username__iexact=username).first()

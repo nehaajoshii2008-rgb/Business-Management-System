@@ -839,3 +839,38 @@ class TestExpensesActivityLogAndDailyClosing:
         assert labels_resp.status_code == 200
         assert b"SOAP1" in labels_resp.content
 
+    def test_login_bruteforce_lockout_and_supabase_pooler_config(self, monkeypatch):
+        from django.conf import settings as dj_settings
+        import importlib
+        import isbms.settings as settings_mod
+
+        # 1. Cookie & header security flags active
+        assert dj_settings.SESSION_COOKIE_HTTPONLY is True
+        assert dj_settings.SESSION_COOKIE_SAMESITE == "Lax"
+        assert dj_settings.SECURE_CONTENT_TYPE_NOSNIFF is True
+
+        # 2. Supabase Transaction Pooler URL configures PgBouncer-safe Django DB settings
+        monkeypatch.setenv(
+            "SUPABASE_DB_URL",
+            "postgresql://postgres.proj123:secret@aws-0-ap-south-1.pooler.supabase.com:6543/postgres",
+        )
+        reloaded = importlib.reload(settings_mod)
+        try:
+            db_cfg = reloaded.DATABASES["default"]
+            assert "postgresql" in db_cfg["ENGINE"]
+            assert db_cfg["CONN_MAX_AGE"] == 0
+            assert db_cfg["DISABLE_SERVER_SIDE_CURSORS"] is True
+        finally:
+            monkeypatch.delenv("SUPABASE_DB_URL", raising=False)
+            importlib.reload(settings_mod)
+
+        # 3. 5 failed login attempts lock out the 6th attempt even with right password
+        anon = Client()
+        for _ in range(5):
+            r = anon.post(reverse("login"), data={"username": "p5_owner", "password": "WrongPassword"})
+            assert r.status_code == 200
+
+        locked_resp = anon.post(reverse("login"), data={"username": "p5_owner", "password": "OwnerP5!123"})
+        assert locked_resp.status_code == 429
+        assert ActivityLog.objects.filter(action="LOGIN_LOCKED").exists()
+

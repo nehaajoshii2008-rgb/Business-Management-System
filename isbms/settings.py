@@ -74,16 +74,40 @@ TEMPLATES = [
 WSGI_APPLICATION = 'isbms.wsgi.application'
 
 # Database
-# Uses PostgreSQL when DATABASE_URL is configured (recommended on Render), or SQLite locally.
+# Uses Supabase / PostgreSQL when SUPABASE_DB_URL or DATABASE_URL is configured, or SQLite locally.
 db_path = "/tmp/db.sqlite3" if (os.environ.get('VERCEL') or os.environ.get('NOW_REGION')) else str(BASE_DIR / 'db.sqlite3')
-_db_url = os.environ.get('DATABASE_URL', '').strip()
-DATABASES = {
-    'default': dj_database_url.config(
+_db_url = os.environ.get('SUPABASE_DB_URL', '').strip() or os.environ.get('DATABASE_URL', '').strip()
+_is_postgres = _db_url.startswith(('postgres://', 'postgresql://'))
+_is_supabase_pooler = _is_postgres and (
+    ':6543' in _db_url
+    or 'pooler.supabase.com' in _db_url
+    or os.environ.get('DB_POOLER', 'False').lower() == 'true'
+)
+_ssl_req = _is_postgres and os.environ.get('DB_SSL_REQUIRE', 'True').lower() == 'true'
+
+if _db_url:
+    _default_db = dj_database_url.parse(
+        _db_url,
+        conn_max_age=0 if _is_supabase_pooler else 600,
+        conn_health_checks=True,
+        ssl_require=_ssl_req,
+    )
+else:
+    _default_db = dj_database_url.config(
         default=f"sqlite:///{db_path}",
         conn_max_age=600,
         conn_health_checks=True,
-        ssl_require=_db_url.startswith(('postgres://', 'postgresql://')) and os.environ.get('DB_SSL_REQUIRE', 'True').lower() == 'true',
     )
+
+if _is_supabase_pooler:
+    # Required by Supabase Transaction Pooler / PgBouncer (port 6543) to avoid cursor errors
+    _default_db['DISABLE_SERVER_SIDE_CURSORS'] = True
+    _default_db.setdefault('OPTIONS', {})
+    if _ssl_req:
+        _default_db['OPTIONS'].setdefault('sslmode', 'require')
+
+DATABASES = {
+    'default': _default_db,
 }
 
 # Password validation
@@ -134,17 +158,28 @@ if EMAIL_HOST_USER and EMAIL_HOST_PASSWORD:
 else:
     EMAIL_BACKEND = 'django.core.mail.backends.console.EmailBackend'
 
-# Security settings for production (disabled for local desktop HTTP)
+# Security, Cookie & Session Timeout Hardening (HTTPS-only cookies enabled in production)
 SECURE_PROXY_SSL_HEADER = ('HTTP_X_FORWARDED_PROTO', 'https')
 CSRF_TRUSTED_ORIGINS = [
     'https://*.onrender.com',
     'https://business-management-system-931w.onrender.com',
 ]
+SESSION_COOKIE_HTTPONLY = True
+SESSION_COOKIE_SAMESITE = 'Lax'
+CSRF_COOKIE_SAMESITE = 'Lax'
+SESSION_COOKIE_AGE = int(os.environ.get('SESSION_COOKIE_AGE', '43200'))  # 12 hours idle timeout
+SESSION_SAVE_EVERY_REQUEST = True
+SECURE_CONTENT_TYPE_NOSNIFF = True
+SECURE_REFERRER_POLICY = 'same-origin'
+
 ENABLE_SSL = os.environ.get('SECURE_SSL_REDIRECT', 'False').lower() == 'true'
 if not DEBUG and ENABLE_SSL:
     SECURE_SSL_REDIRECT = True
     SESSION_COOKIE_SECURE = True
     CSRF_COOKIE_SECURE = True
+    SECURE_HSTS_SECONDS = 31536000
+    SECURE_HSTS_INCLUDE_SUBDOMAINS = True
+    SECURE_HSTS_PRELOAD = True
 else:
     SECURE_SSL_REDIRECT = False
     SESSION_COOKIE_SECURE = False

@@ -1,6 +1,6 @@
 services:
   - type: web
-    name: isbms-pos
+    name: vyapaarsetu-pos
     env: python
     buildCommand: "pip install -r requirements.txt && python manage.py collectstatic --noinput && python manage.py migrate"
     startCommand: "gunicorn isbms.wsgi:application"
@@ -9,13 +9,15 @@ services:
         value: 3.11.0
       - key: DEBUG
         value: "False"
+      - key: SECURE_SSL_REDIRECT
+        value: "True"
       - key: SECRET_KEY
         generateValue: true
       - key: DATABASE_URL
         fromDatabase:
-          name: isbms-db
+          name: vyapaarsetu-db
           property: connectionString
 
 databases:
-  - name: isbms-db
+  - name: vyapaarsetu-db
     plan: free

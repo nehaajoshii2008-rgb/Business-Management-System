@@ -11,7 +11,7 @@ Else
     strAppPath = WshShell.CurrentDirectory & "\Launch_ISBMS.vbs"
     strWorkDir = WshShell.CurrentDirectory
 End If
-strIconPath = WshShell.CurrentDirectory & "\inventory\static\images\bms_icon.ico"
+strIconPath = WshShell.CurrentDirectory & "\inventory\static\images\vyaparsetu_app.ico"
 
 objShortcut.TargetPath = strAppPath
 objShortcut.WorkingDirectory = strWorkDir

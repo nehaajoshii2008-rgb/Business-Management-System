@@ -14,7 +14,7 @@ def build_exe():
     print("==================================================")
 
     base_dir = os.path.dirname(os.path.abspath(__file__))
-    icon_path = os.path.join(base_dir, 'inventory', 'static', 'images', 'bms_icon.ico')
+    icon_path = os.path.join(base_dir, 'inventory', 'static', 'images', 'vyaparsetu_app.ico')
 
     # Data folders and offline demo files to include in executable
     add_data = [

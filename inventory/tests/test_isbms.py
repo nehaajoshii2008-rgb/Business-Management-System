@@ -928,6 +928,8 @@ class TestExpensesActivityLogAndDailyClosing:
         assert dj_settings.WHITENOISE_USE_FINDERS is True
         from django.contrib.staticfiles.finders import find as find_static
         assert find_static("vendor/bootstrap.min.css")
+        assert find_static("images/vyaparsetu_icon.png")
+        assert find_static("images/bms_logo.png")
         assert find_static("images/bms_icon.svg")
 
     def test_bulk_csv_import_uses_batch_queries_and_updates_stock(self):

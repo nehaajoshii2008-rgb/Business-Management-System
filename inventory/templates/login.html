@@ -5,7 +5,7 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Login | VyaparSetu</title>
-    <link rel="icon" type="image/svg+xml" href="{% static 'images/bms_icon.svg' %}">
+    <link rel="icon" type="image/png" href="{% static 'images/vyaparsetu_icon.png' %}">
     <!-- Bootstrap 5 CSS (Local Offline Bundle) -->
     <link href="{% static 'vendor/bootstrap.min.css' %}" rel="stylesheet">
     <link rel="stylesheet" href="{% static 'vendor/bootstrap-icons.css' %}">
@@ -34,10 +34,9 @@
     <div class="auth-card">
         <div class="text-center mb-4">
             <div class="d-inline-flex align-items-center justify-content-center mb-2">
-                <img src="{% static 'images/bms_icon.svg' %}" alt="VyaparSetu Logo" style="height: 56px; width: 56px;" class="rounded-3 shadow">
+                <img src="{% static 'images/bms_logo.png' %}" alt="VyaparSetu Logo" style="height: 112px; width: 112px; object-fit: cover;" class="rounded-4 shadow">
             </div>
             <h3 class="fw-bold text-white mb-1">Business Portal Login</h3>
-            <p class="text-muted small">VyaparSetu</p>
         </div>
 
         {% if error %}

@@ -9,9 +9,15 @@
   "orientation": "any",
   "icons": [
     {
-      "src": "/static/images/bms_icon.svg",
-      "sizes": "192x192 512x512",
-      "type": "image/svg+xml",
+      "src": "/static/images/vyaparsetu_icon_192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "/static/images/vyaparsetu_icon.png",
+      "sizes": "512x512",
+      "type": "image/png",
       "purpose": "any maskable"
     },
     {
@@ -26,14 +32,14 @@
       "short_name": "POS",
       "description": "High-Speed Billing Terminal",
       "url": "/pos/",
-      "icons": [{ "src": "/static/images/bms_icon.svg", "sizes": "192x192" }]
+      "icons": [{ "src": "/static/images/vyaparsetu_icon_192.png", "sizes": "192x192", "type": "image/png" }]
     },
     {
       "name": "Digital Khata",
       "short_name": "Khata",
       "description": "Customer Credit Ledger",
       "url": "/khata/",
-      "icons": [{ "src": "/static/images/bms_icon.svg", "sizes": "192x192" }]
+      "icons": [{ "src": "/static/images/vyaparsetu_icon_192.png", "sizes": "192x192", "type": "image/png" }]
     }
   ]
 }

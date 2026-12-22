@@ -1,4 +1,4 @@
-const CACHE_NAME = 'vyaparsetu-pwa-v3';
+const CACHE_NAME = 'vyaparsetu-pwa-v4';
 const ASSETS_TO_CACHE = [
   '/',
   '/pos/',
@@ -7,9 +7,10 @@ const ASSETS_TO_CACHE = [
   '/static/vendor/bootstrap-icons.css',
   '/static/vendor/fonts/bootstrap-icons.woff2',
   '/static/vendor/html5-qrcode.min.js',
-  '/static/images/bms_icon.svg',
-  '/static/images/bms_logo.svg',
+  '/static/images/vyaparsetu_icon.png',
+  '/static/images/vyaparsetu_icon_192.png',
   '/static/images/bms_logo.png',
+  '/static/images/bms_icon.svg',
   '/static/js/i18n.js',
   '/static/js/ai_tutorial.js',
   '/static/js/offline_sync.js',
